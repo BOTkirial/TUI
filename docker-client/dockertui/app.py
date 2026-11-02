@@ -8,6 +8,7 @@ import threading
 from collections import deque
 from typing import Callable
 
+from rich.segment import Segment
 from rich.text import Text
 from textual import events, work
 from textual.app import ComposeResult
@@ -15,6 +16,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.screen import Screen
+from textual.selection import Selection
+from textual.strip import Strip
 from textual.widgets import (
     Button,
     Checkbox,
@@ -69,6 +72,55 @@ def _clean_log_line(line: str) -> str:
     )
 
 
+class SelectableLog(RichLog):
+    """RichLog sélectionnable à la souris. En Textual 8, RichLog ne pose pas les
+    offsets sur ses lignes ni `get_selection` (seul `Log` le fait, mais sans les
+    couleurs ANSI) : l'écran ne peut donc rien y sélectionner."""
+
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        # lignes complétées par des espaces à la largeur du bloc écrit : retirées
+        text = "\n".join(line.text.rstrip() for line in self.lines)
+        return selection.extract(text), "\n"
+
+    def selection_updated(self, selection: Selection | None) -> None:
+        # le cache de RichLog ignore la sélection
+        self._line_cache.clear()
+        self.refresh()
+
+    def render_line(self, y: int) -> Strip:
+        scroll_x, scroll_y = self.scroll_offset
+        index = scroll_y + y
+        width = self.scrollable_content_region.width
+        if index >= len(self.lines):
+            return Strip.blank(width, self.rich_style)
+        selection = self.text_selection
+        if selection is None:
+            line = self._render_line(index, scroll_x, width)
+        else:
+            line = self._highlight(index, selection).crop_extend(
+                scroll_x, scroll_x + width, self.rich_style
+            )
+        # offsets = position dans le contenu : l'écran en déduit la zone sélectionnée
+        return line.apply_style(self.rich_style).apply_offsets(scroll_x, index)
+
+    def _highlight(self, index: int, selection: Selection) -> Strip:
+        """Ligne `index` avec la partie sélectionnée surlignée."""
+        line = self.lines[index]
+        span = selection.get_span(index)
+        if span is None:
+            return line
+        length = line.cell_length
+        start, end = span
+        end = length if end == -1 else min(end, length)
+        if start >= end:
+            return line
+        before, selected, after = line.divide([start, end, length])
+        style = self.screen.get_component_rich_style("screen--selection")
+        # post_style : le surlignage l'emporte sur les couleurs de la ligne
+        selected = Strip(Segment.apply_style(selected, post_style=style), selected.cell_length)
+        return Strip.join([before, selected, after])
+
+
 # nœud regroupant les conteneurs lancés hors docker compose
 STANDALONE = "(hors compose)"
 
@@ -110,7 +162,7 @@ class LogScreen(Screen):
                 yield Button("← Retour", id="back")
                 yield Checkbox("Suivre", True, id="follow")
                 yield Button("Effacer", id="clear")
-            yield RichLog(
+            yield SelectableLog(
                 id="log-output", max_lines=5_000, markup=False, highlight=False, classes="framed"
             )
             yield Static("", id="status")

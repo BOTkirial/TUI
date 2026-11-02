@@ -1,7 +1,9 @@
 """Environnements : fichiers `.env.<nom>` rangés avec les requêtes.
 
-Un environnement s'applique aux requêtes de **son** dossier (pas des
-sous-dossiers) ; ses variables remplacent les balises `{{NOM}}` à l'envoi.
+Un environnement s'applique aux requêtes de son dossier et de tous ses
+sous-dossiers ; ses variables remplacent les balises `{{NOM}}` à l'envoi.
+Les `.env.<nom>` de même nom le long du chemin sont fusionnés de la racine
+vers le dossier de la requête : le plus proche l'emporte, variable par variable.
 Format dotenv simple :
 
     # commentaire
@@ -68,16 +70,25 @@ def load_envs_dir(directory: str | Path) -> list[EnvFile]:
     return envs
 
 
+def _ancestors(folder: str) -> list[str]:
+    """Dossiers de la racine ("") jusqu'à `folder` inclus : "a/b" → ["", "a", "a/b"]."""
+    parts = [p for p in folder.split("/") if p]
+    return ["/".join(parts[:i]) for i in range(len(parts) + 1)]
+
+
 def list_folder_envs(directory: str | Path, folder: str) -> list[str]:
-    """Noms des environnements du dossier `folder` (relu sur disque, trié)."""
-    path = Path(directory) / folder
-    if not path.is_dir():
-        return []
-    return sorted(
-        p.name[len(ENV_PREFIX):]
-        for p in path.glob(f"{ENV_PREFIX}*")
-        if p.is_file() and valid_env_name(p.name[len(ENV_PREFIX):])
-    )
+    """Noms des environnements visibles depuis `folder` — le sien et ceux de
+    ses ancêtres (relus sur disque, triés, sans doublon)."""
+    names: set[str] = set()
+    for ancestor in _ancestors(folder):
+        path = Path(directory) / ancestor
+        if path.is_dir():
+            names.update(
+                p.name[len(ENV_PREFIX):]
+                for p in path.glob(f"{ENV_PREFIX}*")
+                if p.is_file() and valid_env_name(p.name[len(ENV_PREFIX):])
+            )
+    return sorted(names)
 
 
 def _unquote(raw: str) -> str:
@@ -114,6 +125,18 @@ def read_env(directory: str | Path, env: EnvFile) -> dict[str, str]:
     """Variables d'un environnement (OSError si le fichier est illisible)."""
     text = env_path(directory, env).read_text(encoding="utf-8", errors="replace")
     return parse_env(text)
+
+
+def read_merged_env(directory: str | Path, name: str, folder: str) -> dict[str, str]:
+    """Variables de l'environnement `name` vu depuis `folder` : fusion des
+    `.env.<name>` de la racine jusqu'à `folder`, le plus proche l'emportant
+    (OSError si un fichier existant est illisible)."""
+    variables: dict[str, str] = {}
+    for ancestor in _ancestors(folder):
+        env = EnvFile(name, ancestor)
+        if env_path(directory, env).is_file():
+            variables.update(read_env(directory, env))
+    return variables
 
 
 def serialize_env(variables: dict[str, str]) -> str:

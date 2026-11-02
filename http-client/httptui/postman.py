@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 from .curlimport import has_header
 from .envfile import valid_var_name
-from .httpfile import METHODS, HttpRequest
+from .httpfile import METHODS, HttpRequest, clear_basic_credentials
 
 # Content-Type déduit de `options.raw.language` d'un corps brut
 _RAW_TYPES = {
@@ -131,10 +131,8 @@ def _apply_auth(
         _set_default(headers, "Authorization", f"Bearer {params.get('token', '')}")
     elif kind == "basic":
         user_pass = f"{params.get('username', '')}:{params.get('password', '')}"
-        if "{{" in user_pass:
-            # une variable ne peut pas être résolue avant l'encodage base64
-            warnings.append(f"{where} : auth Basic avec variables, à encoder à la main")
-        token = base64.b64encode(user_pass.encode()).decode()
+        # avec variables : laissé en clair, encodé à l'envoi après substitution
+        token = user_pass if "{{" in user_pass else base64.b64encode(user_pass.encode()).decode()
         _set_default(headers, "Authorization", f"Basic {token}")
     elif kind == "apikey":
         key, value = params.get("key", ""), params.get("value", "")
@@ -274,11 +272,18 @@ def parse_postman(data) -> PostmanImport:
 
 
 def _export_request(req: HttpRequest) -> dict:
-    request: dict = {
-        "method": req.method,
-        "header": [{"key": k, "value": v, "type": "text"} for k, v in req.headers.items()],
-        "url": req.url,
-    }
+    request: dict = {"method": req.method, "header": [], "url": req.url}
+    for key, value in req.headers.items():
+        credentials = clear_basic_credentials(value) if key.lower() == "authorization" else None
+        if credentials is not None:
+            # Basic en clair : Postman l'enverrait tel quel, il doit devenir une auth Basic
+            username, _, password = credentials.partition(":")
+            request["auth"] = {"type": "basic", "basic": [
+                {"key": "username", "value": username, "type": "string"},
+                {"key": "password", "value": password, "type": "string"},
+            ]}
+        else:
+            request["header"].append({"key": key, "value": value, "type": "text"})
     if req.body.strip():
         content_type = next(
             (v.lower() for k, v in req.headers.items() if k.lower() == "content-type"), ""

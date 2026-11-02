@@ -8,6 +8,8 @@ Un fichier = une requête, le nom de fichier sert de nom affiché :
     { "body": "éventuel" }
 
 Les fichiers peuvent être rangés dans des sous-dossiers du répertoire des requêtes.
+`Authorization: Basic {{user}}:{{password}}` peut s'écrire en clair : il est
+encodé en base64 à l'envoi, une fois les variables remplacées.
 """
 
 from __future__ import annotations
@@ -44,6 +46,18 @@ def format_headers(headers: dict[str, str]) -> str:
 def invalid_header_lines(lines: list[str]) -> list[str]:
     """Lignes non vides sans `:`, ignorées par `parse_headers`."""
     return [line.strip() for line in lines if line.strip() and ":" not in line]
+
+
+def clear_basic_credentials(value: str) -> str | None:
+    """`user:password` d'une valeur `Basic user:password` écrite en clair, sinon None.
+
+    Du base64 ne contient jamais `:` : une valeur déjà encodée renvoie None.
+    """
+    scheme, _, credentials = value.strip().partition(" ")
+    credentials = credentials.strip()
+    if scheme.lower() != "basic" or ":" not in credentials:
+        return None
+    return credentials
 
 
 def parse_headers(lines: list[str]) -> dict[str, str]:

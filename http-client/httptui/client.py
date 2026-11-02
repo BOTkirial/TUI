@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from http.cookiejar import CookieJar
 
 import httpx
 
-from .httpfile import HttpRequest
+from .httpfile import HttpRequest, clear_basic_credentials
 
 
 @dataclass
@@ -42,6 +43,21 @@ class _NoCookieJar(CookieJar):
         pass
 
 
+def _encode_basic_auth(headers: dict[str, str]) -> dict[str, str]:
+    """En-têtes à envoyer : `Authorization: Basic user:password` en clair encodé en base64.
+
+    Fait ici, au dernier moment, pour que variables d'environnement et
+    balises de fuzzing aient déjà été remplacées.
+    """
+    encoded = {}
+    for key, value in headers.items():
+        credentials = clear_basic_credentials(value) if key.lower() == "authorization" else None
+        if credentials is not None:
+            value = "Basic " + base64.b64encode(credentials.encode("utf-8")).decode()
+        encoded[key] = value
+    return encoded
+
+
 def make_client(timeout: float = 30.0) -> httpx.AsyncClient:
     """Crée un client réutilisable (connexions persistantes / keep-alive)."""
     return httpx.AsyncClient(
@@ -61,12 +77,13 @@ async def send_request(
     jetable est créé le temps de l'appel.
     """
     start = time.perf_counter()
+    headers = _encode_basic_auth(request.headers) or None
     try:
         if client is not None:
             response = await client.request(
                 request.method,
                 request.url,
-                headers=request.headers or None,
+                headers=headers,
                 content=request.body.encode("utf-8") if request.body else None,
             )
         else:
@@ -74,7 +91,7 @@ async def send_request(
                 response = await owned.request(
                     request.method,
                     request.url,
-                    headers=request.headers or None,
+                    headers=headers,
                     content=request.body.encode("utf-8") if request.body else None,
                 )
         elapsed = (time.perf_counter() - start) * 1000

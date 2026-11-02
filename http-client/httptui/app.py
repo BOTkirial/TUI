@@ -48,7 +48,7 @@ from .envfile import (
     env_path,
     list_folder_envs,
     load_envs_dir,
-    read_env,
+    read_merged_env,
     serialize_env,
     substitute,
     used_variables,
@@ -264,8 +264,71 @@ class CurlPrompt(ModalScreen[tuple[str, str] | None]):
         self.dismiss(None)
 
 
+# au-delà, un collage n'est pas inséré dans la TextArea (3,5 s pour 3 Mo, puis saisie poussive)
+_BIG_PASTE = 100_000
+
+
+def _count_requests(items) -> int:
+    """Nombre de requêtes d'une liste `item` Postman (dossiers parcourus)."""
+    if not isinstance(items, list):
+        return 0
+    return sum(
+        _count_requests(i["item"]) if "item" in i else 1
+        for i in items if isinstance(i, dict)
+    )
+
+
+class BigPasteArea(TextArea):
+    """TextArea qui garde un gros collage en mémoire et n'en affiche qu'un résumé.
+
+    `value` = texte collé s'il est gros, sinon le contenu de la zone ;
+    toute modification du résumé abandonne le collage.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._big_text: str | None = None
+        self._summary = ""
+
+    @property
+    def value(self) -> str:
+        return self._big_text if self._big_text is not None else self.text
+
+    def _on_paste(self, event: events.Paste) -> None:
+        # Textual appelle ensuite TextArea._on_paste (insertion), sauf prevent_default
+        if len(event.text) <= _BIG_PASTE:
+            return
+        event.prevent_default()
+        self._big_text = event.text
+        self._summary = f"⟨ JSON collé : {len(event.text) / 1e6:.1f} Mo{self._describe(event.text)} ⟩\n" \
+            "(modifier ce texte annule le collage)"
+        self.load_text(self._summary)
+
+    @staticmethod
+    def _describe(text: str) -> str:
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError) as exc:  # RecursionError : JSON trop imbriqué
+            return f" — JSON invalide : {exc}"
+        if not isinstance(data, dict):
+            return ""
+        if isinstance(data.get("info"), dict):
+            try:
+                count = _count_requests(data.get("item"))
+            except RecursionError:
+                count = "?"
+            return f" — collection « {data['info'].get('name', '?')} », {count} requête(s)"
+        if "values" in data:
+            return f" — environnement « {data.get('name', '?')} »"
+        return ""
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if self._big_text is not None and self.text != self._summary:
+            self._big_text = None
+
+
 class PostmanPrompt(ModalScreen[tuple[str, str] | None]):
-    """Chemin d'un export Postman (collection ou environnement) + dossier cible."""
+    """Collage d'un export Postman (collection ou environnement) + dossier cible."""
 
     BINDINGS = [Binding("escape", "cancel", "Annuler")]
 
@@ -276,10 +339,13 @@ class PostmanPrompt(ModalScreen[tuple[str, str] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog", classes="wide"):
             yield Label(
-                Text(f"Fichier JSON exporté de Postman (collection v2.x ou environnement, relatif à {self.app.root})"),
+                Text(
+                    "JSON exporté de Postman (collection v2.x ou environnement) "
+                    f"— ou chemin du fichier, relatif à {self.app.root}"
+                ),
                 classes="section",
             )
-            yield Input(placeholder="ma-collection.postman_collection.json", id="source")
+            yield BigPasteArea(id="postman-json", soft_wrap=True, classes="framed")
             yield Label("Importer dans le dossier (vide = racine)", classes="section")
             yield Input(self._target, placeholder="dossier/", id="target")
             with Horizontal(id="dialog-buttons"):
@@ -287,10 +353,10 @@ class PostmanPrompt(ModalScreen[tuple[str, str] | None]):
                 yield Button("Annuler", id="cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#source", Input).focus()
+        self.query_one("#postman-json", BigPasteArea).focus()
 
     def _submit(self) -> None:
-        source = self.query_one("#source", Input).value.strip()
+        source = self.query_one("#postman-json", BigPasteArea).value.strip()
         target = self.query_one("#target", Input).value
         self.dismiss((source, target) if source else None)
 
@@ -861,11 +927,13 @@ class RequestListScreen(Screen):
             if parts is None:
                 return
             base = "/".join(parts)
-            # chemin relatif : par rapport à HTTP_ROOT (/work/http dans Docker)
-            path = self.app.root / Path(source).expanduser()
             try:
-                imported = parse_postman(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError) as exc:
+                if not source.startswith(("{", "[")):
+                    # pas du JSON : chemin de fichier, relatif à HTTP_ROOT (/work/http dans Docker)
+                    path = self.app.root / Path(source).expanduser()
+                    source = path.read_text(encoding="utf-8")
+                imported = parse_postman(json.loads(source))
+            except (OSError, ValueError, RecursionError) as exc:
                 self.notify(f"Import Postman impossible : {exc}", severity="error")
                 return
             try:
@@ -960,10 +1028,9 @@ class RequestListScreen(Screen):
             # ajoutée tout de suite : `_unique_name` doit la voir pour la suivante
             self.app.requests.append(req)
             saved.append(req)
-        # variables de collection : un .env par dossier importé (portée = dossier seul)
+        # variables de collection : un seul .env à la racine de l'import (hérité par les sous-dossiers)
         if imported.variables:
-            for folder in sorted({r.folder for r in saved}):
-                self._write_env(EnvFile(imported.name, folder), imported.variables)
+            self._write_env(EnvFile(imported.name, base), imported.variables)
         folders = {r.folder for r in saved}
         # dépliés : les dossiers importés et tous leurs parents
         expanded = {"/".join(f.split("/")[:i]) for f in folders for i in range(1, f.count("/") + 2)}
@@ -1234,7 +1301,7 @@ class RequestScreen(Screen[HttpRequest]):
         return not missing
 
     def _with_env(self, then: Callable[[HttpRequest], None]) -> None:
-        """Demande l'environnement (si le dossier en a) puis appelle `then`
+        """Demande l'environnement (si le dossier ou un ancêtre en a) puis appelle `then`
         avec la requête de l'éditeur, variables `{{NOM}}` substituées."""
         request = self._current_request()
         self._warn_headers()
@@ -1248,7 +1315,7 @@ class RequestScreen(Screen[HttpRequest]):
             variables: dict[str, str] = {}
             if name != _NO_ENV:
                 try:
-                    variables = read_env(self.app.requests_dir, EnvFile(name, folder))
+                    variables = read_merged_env(self.app.requests_dir, name, folder)
                 except OSError as exc:
                     self.notify(f"Environnement illisible : {exc}", severity="error")
                     return
