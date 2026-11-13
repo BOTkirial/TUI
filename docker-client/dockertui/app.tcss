@@ -80,3 +80,8 @@ FilterPane {
 #status {
     max-height: 3;
 }
+
+/* écran Logs : pas de marge sous le journal, la place va aux lignes */
+LogScreen #page {
+    padding-bottom: 0;
+}

@@ -180,7 +180,10 @@ class LogScreen(Screen):
             engine.stop_logs(self._proc)
 
     def _set_status(self, text: str) -> None:
-        self.query_one("#status", Static).update(Text(text))
+        status = self.query_one("#status", Static)
+        status.update(Text(text))
+        # vide = masquée, pour rendre sa ligne (et sa marge) aux logs
+        status.display = bool(text)
 
     @work(thread=True, exclusive=True, group="logs")
     def _stream(self) -> None:
@@ -194,7 +197,8 @@ class LogScreen(Screen):
         if self._closing:
             engine.stop_logs(proc)
             return
-        call_ui(self, self._set_status, "● Flux en direct")
+        # flux établi : la ligne d'état n'a plus rien d'utile à dire, on la masque
+        call_ui(self, self._set_status, "")
         # lecture par blocs : découper des octets coûte peu, le décodage n'est fait
         # que pour les lignes affichées. Fin de boucle = processus mort (écran
         # fermé, conteneur arrêté…)
