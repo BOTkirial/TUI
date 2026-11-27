@@ -144,6 +144,7 @@ class Container:
     labels: dict[str, str]
     mounts: list[Mount] = field(default_factory=list)
     networks: list[str] = field(default_factory=list)
+    ips: dict[str, str] = field(default_factory=dict)  # réseau → IP (réseaux qui en attribuent une)
 
     @property
     def project(self) -> str:
@@ -275,6 +276,7 @@ def _inspect_containers() -> list[Container]:
                 for m in data.get("Mounts") or []
             ],
             networks=sorted((net.get("Networks") or {}).keys()),
+            ips=_ips(net.get("Networks") or {}),
         ))
     containers.sort(key=lambda c: (c.project, c.service, c.name))
     return containers
@@ -287,6 +289,17 @@ def _status(state: dict) -> str:
         return f"exited ({state.get('ExitCode', '?')})"
     health = (state.get("Health") or {}).get("Status")
     return f"{status} ({health})" if health else status
+
+
+def _ips(networks: dict) -> dict[str, str]:
+    """IP par réseau (IPv4, sinon IPv6) ; les réseaux sans IP (host, none, arrêté) sont omis."""
+    ips = {}
+    for name, settings in sorted(networks.items()):
+        settings = settings or {}
+        ip = settings.get("IPAddress") or settings.get("GlobalIPv6Address")
+        if ip:
+            ips[name] = ip
+    return ips
 
 
 def _ports(ports: dict) -> str:

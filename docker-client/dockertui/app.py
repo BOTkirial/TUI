@@ -974,6 +974,7 @@ def _container_detail(c: Container) -> Text:
         _detail_line(text, "Stack", f"{c.project} / {c.service}")
     _detail_line(text, "Ports", c.ports or "—")
     _detail_line(text, "Réseaux", _join(c.networks))
+    _detail_line(text, "IP", _container_ips(c))
     text.append("Montages :\n", style="bold")
     for m in c.mounts:
         text.append(f"  [{m.type}] ", style="dim")
@@ -981,6 +982,13 @@ def _container_detail(c: Container) -> Text:
     if not c.mounts:
         text.append("  —\n")
     return text
+
+
+def _container_ips(c: Container) -> str:
+    """IP seule sur un réseau unique, sinon « IP (réseau) » pour chacun."""
+    if len(c.ips) == 1:
+        return next(iter(c.ips.values()))
+    return _join([f"{ip} ({name})" for name, ip in c.ips.items()])
 
 
 def _stack_detail(s: Stack) -> Text:
