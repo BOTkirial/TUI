@@ -6,6 +6,7 @@ import os
 import re
 import threading
 from collections import deque
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
 from rich.segment import Segment
@@ -39,7 +40,7 @@ from textual.worker import Worker, get_current_worker
 from tui_common import COMMON_CSS, BaseApp, ConfirmPrompt, CopyTable, call_ui, matches
 
 from . import engine
-from .engine import Container, DockerError, Image, Network, Snapshot, Stack, Volume
+from .engine import Container, DockerError, Image, LogPurge, Network, Snapshot, Stack, Volume
 
 # pastille d'état des conteneurs : état Docker -> style
 STATE_STYLES = {
@@ -121,6 +122,36 @@ class SelectableLog(RichLog):
         return Strip.join([before, selected, after])
 
 
+def _plain_log(text: str) -> str:
+    """Logs bruts -> texte copiable : toutes les séquences de contrôle retirées
+    (couleurs comprises), fins de ligne « \\r\\n » ramenées à « \\n »."""
+    return _CONTROL.sub("", text)
+
+
+def _purge_cutoff() -> tuple[str, datetime]:
+    """Limite de la purge des logs : minuit hier, heure locale (logs d'hier et
+    d'aujourd'hui conservés). En UTC pour le script (horodatages Docker en UTC),
+    et en local pour l'affichage."""
+    start = datetime.combine(date.today() - timedelta(days=1), time()).astimezone()
+    return start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), start
+
+
+def _human_size(size: int) -> str:
+    """Octets -> « 45,6 Mo »."""
+    value = float(size)
+    for unit in ("o", "Ko", "Mo", "Go"):
+        if value < 1024 or unit == "Go":
+            break
+        value /= 1024
+    text = f"{value:.0f}" if unit == "o" else f"{value:.1f}".replace(".", ",")
+    return f"{text} {unit}"
+
+
+def _count(n: int) -> str:
+    """12345 -> « 12 345 »."""
+    return f"{n:,}".replace(",", " ")
+
+
 # nœud regroupant les conteneurs lancés hors docker compose
 STANDALONE = "(hors compose)"
 
@@ -133,7 +164,13 @@ class LogScreen(Screen):
         Binding("f9", "close", "Retour", show=False),
         Binding("ctrl+f", "toggle_follow", "Suivre"),
         Binding("ctrl+l", "clear", "Effacer"),
+        Binding("ctrl+a", "copy_all", "Tout copier"),
+        Binding("ctrl+k", "purge", "Purger"),
     ]
+
+    # au-delà, copie refusée : OSC 52 fait transiter le texte (en base64) par le
+    # terminal, qui fige ou tronque sur de très gros volumes
+    _MAX_COPY = 10_000_000
 
     # rafraîchissement de l'affichage : les lignes reçues entre deux passages
     # sont écrites en un seul bloc (un rendu par ligne fige l'app sur un gros débit)
@@ -153,6 +190,8 @@ class LogScreen(Screen):
         self._pending: deque[bytes] = deque(maxlen=self._MAX_PENDING)
         self._dropped = 0
         self._lock = threading.Lock()
+        # purge des logs en cours (comptage, confirmation ou suppression)
+        self._purging = False
 
     def compose(self) -> ComposeResult:
         kind = "stack" if isinstance(self._target, Stack) else "conteneur"
@@ -162,6 +201,10 @@ class LogScreen(Screen):
                 yield Button("← Retour", id="back")
                 yield Checkbox("Suivre", True, id="follow")
                 yield Button("Effacer", id="clear")
+                yield Button("Tout copier", id="copy-all")
+                # purge des fichiers de logs : conteneur seulement, action destructrice en dernier
+                if isinstance(self._target, Container):
+                    yield Button("Purger", variant="error", id="purge")
             yield SelectableLog(
                 id="log-output", max_lines=5_000, markup=False, highlight=False, classes="framed"
             )
@@ -254,8 +297,18 @@ class LogScreen(Screen):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "clear":
             self.action_clear()
+        elif event.button.id == "copy-all":
+            self.action_copy_all()
+        elif event.button.id == "purge":
+            self.action_purge()
         elif event.button.id == "back":
             self.action_close()
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # purge : conteneur seulement (masquée du pied de page pour une stack)
+        if action == "purge":
+            return isinstance(self._target, Container)
+        return True
 
     def action_toggle_follow(self) -> None:
         follow = self.query_one("#follow", Checkbox)
@@ -266,6 +319,104 @@ class LogScreen(Screen):
 
     def action_close(self) -> None:
         self.app.pop_screen()
+
+    # --- copie de tous les logs ---------------------------------------------------
+    def action_copy_all(self) -> None:
+        """Copie l'intégralité des logs (pas seulement les lignes affichées)."""
+        self._set_status("⏳ Lecture de tous les logs…")
+        self._copy_all()
+
+    @work(thread=True, exclusive=True, group="copy")
+    def _copy_all(self) -> None:
+        try:
+            text = engine.read_logs(self._target, self._MAX_COPY)
+        except engine.LogsTooLarge:
+            command = (
+                f"docker compose -p {self._target.name} logs --no-color"
+                if isinstance(self._target, Stack) else f"docker logs {self._target.name}"
+            )
+            call_ui(self, self._set_status,
+                    f"✗ Logs trop volumineux pour le presse-papiers (> "
+                    f"{_human_size(self._MAX_COPY)}) : {command} > fichier.log")
+            return
+        except DockerError as exc:
+            call_ui(self, self._set_status, f"✗ Copie des logs : {exc.tail()}")
+            return
+        call_ui(self, self._copy_done, _plain_log(text))
+
+    def _copy_done(self, text: str) -> None:
+        self._set_status("")
+        if not text:
+            self.app.notify("Aucun log à copier", severity="warning")
+            return
+        self.app.copy_to_clipboard(text)
+        lines = text.count("\n") + (not text.endswith("\n"))
+        size = _human_size(len(text.encode()))
+        self.app.notify(f"{_count(lines)} ligne(s) de logs copiée(s) ({size})")
+
+    # --- purge des fichiers de logs --------------------------------------------
+    def action_purge(self) -> None:
+        """Supprime les logs antérieurs à hier 00:00, après confirmation chiffrée."""
+        if not isinstance(self._target, Container) or self._purging:
+            return
+        self._purging = True
+        cutoff, start = _purge_cutoff()
+        self._set_status("⏳ Analyse des fichiers de logs…")
+        self._purge_count(cutoff, start)
+
+    @work(thread=True, group="purge")
+    def _purge_count(self, cutoff: str, start: datetime) -> None:
+        try:
+            result = engine.purge_logs(self._target, cutoff, apply=False)
+        except DockerError as exc:
+            call_ui(self, self._purge_failed, exc)
+            return
+        call_ui(self, self._purge_confirm, result, cutoff, start)
+
+    def _purge_confirm(self, result: LogPurge, cutoff: str, start: datetime) -> None:
+        self._set_status("")
+        limit = start.strftime("%d/%m/%Y %H:%M")
+        if not result.lines:
+            self._purging = False
+            self.app.notify(f"Aucune ligne de log antérieure au {limit}")
+            return
+        question = (
+            f"Purger les logs du conteneur « {self._target.name} » ?\n\n"
+            f"Lignes antérieures au {limit} : {_count(result.lines)} "
+            f"({_human_size(result.bytes)} sur {_human_size(result.size)}).\n"
+            "Les logs d'hier et d'aujourd'hui sont conservés."
+        )
+        if result.skipped:
+            question += f"\n{result.skipped} fichier(s) de rotation compressé(s) ignoré(s)."
+
+        def done(confirmed: bool | None) -> None:
+            if confirmed:
+                self._set_status("⏳ Purge des logs…")
+                self._purge_apply(cutoff)
+            else:
+                self._purging = False
+
+        self.app.push_screen(ConfirmPrompt(question, "Purger"), done)
+
+    @work(thread=True, group="purge")
+    def _purge_apply(self, cutoff: str) -> None:
+        try:
+            result = engine.purge_logs(self._target, cutoff, apply=True)
+        except DockerError as exc:
+            call_ui(self, self._purge_failed, exc)
+            return
+        call_ui(self, self._purge_done, result)
+
+    def _purge_done(self, result: LogPurge) -> None:
+        self._purging = False
+        self._set_status(
+            f"✓ {_count(result.lines)} ligne(s) supprimée(s) ({_human_size(result.bytes)})"
+        )
+
+    def _purge_failed(self, exc: DockerError) -> None:
+        self._purging = False
+        self._set_status(f"✗ Purge des logs : {exc.tail()}")
+        self.app.notify(exc.tail(6), title="Purge des logs", severity="error", timeout=8)
 
 
 class InspectOutput(TextArea):

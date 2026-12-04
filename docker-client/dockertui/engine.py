@@ -461,6 +461,45 @@ def follow_logs(target: Container | Stack, tail: int = 500) -> subprocess.Popen:
     return _popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
+class LogsTooLarge(DockerError):
+    """Logs plus volumineux que la limite demandée (lecture interrompue)."""
+
+
+def read_logs(target: Container | Stack, max_bytes: int) -> str:
+    """Intégralité des logs d'un conteneur (`docker logs`, `docker compose logs` pour
+    une stack, sans couleurs), stdout et stderr fusionnés.
+
+    Lecture interrompue au-delà de `max_bytes` (LogsTooLarge) : la mémoire reste
+    bornée même pour un conteneur de plusieurs Go de logs.
+    """
+    if isinstance(target, Stack):
+        cmd = ["compose", "-p", target.name, "logs", "--no-color"]
+    else:
+        cmd = ["logs", target.id]
+    proc = _popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    data = bytearray()
+    try:
+        fd = proc.stdout.fileno()
+        while chunk := os.read(fd, 65536):
+            data += chunk
+            if len(data) > max_bytes:
+                _kill(proc)
+                raise LogsTooLarge(f"logs de plus de {max_bytes // 1_000_000} Mo")
+        code = proc.wait(timeout=_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        _kill(proc)
+        raise DockerError(f"délai dépassé : docker {' '.join(cmd)}") from exc
+    finally:
+        proc.stdout.close()
+        proc.wait()
+        _forget(proc)
+    text = data.decode(errors="replace")
+    if code != 0:
+        # erreur du CLI (conteneur supprimé…) : son message est dans la sortie fusionnée
+        raise DockerError(text.strip() or f"docker {cmd[0]} : code {code}")
+    return text
+
+
 def stop_logs(proc: subprocess.Popen) -> None:
     """Arrête un flux de `follow_logs` (tout son groupe : CLI et plugin compose)."""
     _kill(proc, signal.SIGTERM)
@@ -496,3 +535,139 @@ def remove_network(network: Network) -> None:
 
 def remove_volume(volume: Volume) -> None:
     run("volume", "rm", volume.name)
+
+
+# --- purge des logs --------------------------------------------------------
+# Les fichiers de logs (pilote json-file) sont sur l'hôte, lisibles par root
+# seulement : un conteneur auxiliaire jetable monte leur dossier et exécute ce
+# script (accès au socket = root sur l'hôte, pas besoin de sudo).
+#   argv : mode (count | purge), chemin du fichier, limite « AAAA-MM-JJTHH:MM:SS » (UTC)
+#   sortie : JSON {lines, bytes, size, skipped}
+_PURGE_SCRIPT = r'''
+import json, os, re, shutil, sys, tempfile
+
+mode, path, cutoff = sys.argv[1:4]
+
+
+def old_part(f):
+    """(octets, lignes) en tête de fichier antérieurs à la limite.
+
+    Les lignes sont chronologiques : on s'arrête à la 1re récente. Une ligne
+    sans fin (en cours d'écriture par Docker) n'est jamais comptée.
+    """
+    offset = lines = 0
+    for line in f:
+        if not line.endswith(b"\n"):
+            break
+        # format json-file : {"log":"…","stream":"stdout","time":"2026-12-03T10:00:00.123Z"}
+        i = line.rfind(b'"time":"')
+        if i >= 0 and line[i + 8:i + 27].decode("ascii", "replace") >= cutoff:
+            break
+        offset += len(line)
+        lines += 1
+    return offset, lines
+
+
+def purge(path, offset):
+    """Retire les `offset` premiers octets en gardant le même fichier (Docker le
+    tient ouvert) : copie de la fin, troncature, puis réécriture en ajout."""
+    with tempfile.TemporaryFile() as kept:
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            shutil.copyfileobj(f, kept)
+            # lignes écrites par Docker entre la copie et ici : perdues (instant très court)
+            f.truncate(0)
+        kept.seek(0)
+        # Docker écrit en O_APPEND, une ligne par write : on écrit aussi en ajout,
+        # par blocs de lignes entières, pour qu'une ligne de Docker ne puisse pas
+        # s'intercaler au milieu d'une des nôtres
+        with open(path, "ab", buffering=0) as out:
+            block = []
+            for line in kept:
+                block.append(line)
+                if len(block) >= 1000:
+                    out.write(b"".join(block))
+                    block = []
+            if block:
+                out.write(b"".join(block))
+
+
+# fichier courant + rotations non compressées (max-file) : <chemin>.1, .2…
+directory, name = os.path.split(path)
+rotated = re.compile(re.escape(name) + r"\.(\d+)(\.gz)?$")
+files, skipped = [path], 0
+for entry in sorted(os.listdir(directory)):
+    m = rotated.match(entry)
+    if m and m[2]:
+        skipped += 1  # rotations compressées : laissées telles quelles
+    elif m:
+        files.append(os.path.join(directory, entry))
+
+total = {"lines": 0, "bytes": 0, "size": 0, "skipped": skipped}
+for file in files:
+    if not os.path.isfile(file):
+        continue
+    total["size"] += os.path.getsize(file)
+    with open(file, "rb") as f:
+        offset, lines = old_part(f)
+    if mode == "purge" and offset:
+        purge(file, offset)
+    total["lines"] += lines
+    total["bytes"] += offset
+print(json.dumps(total))
+'''
+
+# image du conteneur auxiliaire hors Docker (dans le conteneur `tui` : sa propre image)
+_PURGE_FALLBACK_IMAGE = "python:3.12-slim"
+
+
+@dataclass
+class LogPurge:
+    """Lignes de logs antérieures à la limite (à supprimer, ou supprimées)."""
+
+    lines: int
+    bytes: int
+    size: int  # taille totale des fichiers de logs
+    skipped: int  # rotations compressées (.gz) ignorées
+
+
+def _purge_image() -> str:
+    """Image contenant Python pour le conteneur auxiliaire : celle de la TUI si possible
+    (déjà présente, pas de téléchargement)."""
+    own = own_container_id()
+    if own:
+        try:
+            return run("inspect", "--format", "{{.Image}}", own).strip()
+        except DockerError:
+            pass
+    return _PURGE_FALLBACK_IMAGE
+
+
+def purge_logs(container: Container, cutoff: str, apply: bool) -> LogPurge:
+    """Compte (apply=False) ou supprime (apply=True) les lignes de logs du conteneur
+    antérieures à `cutoff` (UTC, « AAAA-MM-JJTHH:MM:SS »).
+
+    Pilote json-file uniquement (seul format lisible ligne à ligne).
+    """
+    info = json.loads(run(
+        "inspect", "--format",
+        '{"driver": {{json .HostConfig.LogConfig.Type}}, "path": {{json .LogPath}}}',
+        container.id,
+    ))
+    if info["driver"] != "json-file":
+        raise DockerError(
+            f"pilote de logs « {info['driver']} » : purge possible avec json-file uniquement"
+        )
+    if not info["path"]:
+        return LogPurge(0, 0, 0, 0)  # conteneur jamais démarré : pas encore de fichier
+    directory, name = os.path.split(info["path"])
+    # comptage en lecture seule ; aucun réseau ni log pour le conteneur auxiliaire
+    volume = f"{directory}:/logs" + ("" if apply else ":ro")
+    output = run(
+        "run", "--rm", "--network", "none", "--log-driver", "none",
+        "-v", volume, "--entrypoint", "python3", _purge_image(),
+        "-I", "-c", _PURGE_SCRIPT, "purge" if apply else "count", f"/logs/{name}", cutoff,
+        timeout=600,
+    )
+    data = json.loads(output.strip().splitlines()[-1])
+    return LogPurge(data["lines"], data["bytes"], data["size"], data["skipped"])

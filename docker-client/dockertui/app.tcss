@@ -72,6 +72,11 @@ FilterPane {
     margin: 1 0;
 }
 
+/* largeur minimale réduite : à 80 colonnes, « Purger » sortait de l'écran */
+LogScreen .button-bar Button {
+    min-width: 8;
+}
+
 #log-output, #inspect-output {
     height: 1fr;
 }

@@ -33,4 +33,6 @@ services:
       # docker-tui : `compose up` relit les fichiers compose à leur chemin hôte
       # (labels des conteneurs) ; $HOME monté au même chemin, en lecture seule
       - ${HOME}:${HOME}:ro
+      # fuseau horaire de l'hôte (docker-tui : purge des logs « depuis hier 00:00 »)
+      - /etc/localtime:/etc/localtime:ro
     command: sleep infinity
