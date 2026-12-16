@@ -14,6 +14,7 @@ encodé en base64 à l'envoi, une fois les variables remplacées.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,8 +125,17 @@ def parse_request_file(path: str | Path) -> HttpRequest | None:
     return _parse_block(p.stem, lines)
 
 
-def _is_hidden(path: Path, base: Path) -> bool:
-    return any(part.startswith(".") for part in path.relative_to(base).parts)
+def walk_dir(directory: str | Path):
+    """Parcourt `directory` hors dossiers cachés (`.git`…, jamais visités) :
+    (dossier relatif en `a/b`, "" = racine ; sous-dossiers ; fichiers), triés."""
+    base = Path(directory)
+    if not base.is_dir():
+        return
+    for root, dirnames, filenames in os.walk(base):
+        # élagage en place : os.walk ne descend pas dans les dossiers retirés
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel = Path(root).relative_to(base).as_posix()
+        yield ("" if rel == "." else rel), dirnames, sorted(filenames)
 
 
 def load_requests_dir(directory: str | Path) -> list[HttpRequest]:
@@ -134,29 +144,23 @@ def load_requests_dir(directory: str | Path) -> list[HttpRequest]:
     Le sous-dossier de chaque fichier est conservé dans `HttpRequest.folder` ;
     les dossiers cachés (`.git`…) sont ignorés.
     """
-    base = Path(directory)
     requests: list[HttpRequest] = []
-    if base.is_dir():
-        for path in sorted(base.rglob("*.http")):
-            if _is_hidden(path, base):
-                continue
-            req = parse_request_file(path)
-            if req is not None:
-                rel = path.parent.relative_to(base).as_posix()
-                req.folder = "" if rel == "." else rel
-                requests.append(req)
+    for folder, _, filenames in walk_dir(directory):
+        for filename in filenames:
+            if filename.endswith(".http") and not filename.startswith("."):
+                req = parse_request_file(Path(directory) / folder / filename)
+                if req is not None:
+                    req.folder = folder
+                    requests.append(req)
     return requests
 
 
 def list_request_folders(directory: str | Path) -> list[str]:
     """Sous-dossiers (relatifs, triés), y compris vides, hors dossiers cachés."""
-    base = Path(directory)
-    if not base.is_dir():
-        return []
     return sorted(
-        d.relative_to(base).as_posix()
-        for d in base.rglob("*")
-        if d.is_dir() and not _is_hidden(d, base)
+        f"{folder}/{d}" if folder else d
+        for folder, dirnames, _ in walk_dir(directory)
+        for d in dirnames
     )
 
 

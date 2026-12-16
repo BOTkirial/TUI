@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Hashable, Iterable
+
+from rich.cells import cell_len
+from rich.text import Text
 from textual import events
 from textual.widgets import DataTable
 
@@ -9,17 +14,52 @@ from .clipboard import to_clipboard
 
 
 class AutoWidthTable(DataTable):
-    """DataTable dont les colonnes automatiques s'affichent à leur vraie largeur.
+    """DataTable dont les colonnes automatiques s'affichent à leur vraie largeur,
+    et dont la largeur des colonnes est calculée vite sur de gros résultats.
 
-    Contournement Textual (8.x) : la largeur des colonnes automatiques n'est
-    calculée qu'au prochain idle, et la largeur ne fait pas partie de la clé du
-    cache des cellules rendues ; celles affichées entre-temps (à la largeur de
-    l'en-tête) restaient tronquées, typiquement après un filtre.
+    Contournements Textual (8.x) :
+    - la largeur des colonnes automatiques n'est calculée qu'au prochain idle, et
+      la largeur ne fait pas partie de la clé du cache des cellules rendues ;
+      celles affichées entre-temps (à la largeur de l'en-tête) restaient
+      tronquées, typiquement après un filtre : le cache est vidé après le calcul ;
+    - ce calcul passe par la mesure générique de Rich, cellule par cellule
+      (~1,4 s pour 10 000 lignes de 5 colonnes) : pour des cellules `Text` sur
+      une ligne, la largeur est lue directement (~10 fois plus rapide).
     """
 
     def _update_dimensions(self, new_rows) -> None:
-        super()._update_dimensions(new_rows)
+        if not self._fast_update_dimensions(new_rows):
+            super()._update_dimensions(new_rows)
         self._clear_caches()
+
+    def _fast_update_dimensions(self, new_rows) -> bool:
+        """Largeurs des colonnes pour des lignes de `Text` simples ; False (rien
+        modifié) si une ligne sort de ce cas, le calcul de Textual prend alors le relais."""
+        columns = self.ordered_columns
+        widths = [column.content_width for column in columns]
+        for row_key in new_rows:
+            row = self.rows.get(row_key)
+            if row is None:
+                continue  # retirée avant l'idle
+            if row.label is not None or row.auto_height:
+                return False
+            cells = self._data.get(row_key, {})
+            for i, column in enumerate(columns):
+                cell = cells.get(column.key)
+                if cell is None:
+                    continue
+                if not isinstance(cell, Text):
+                    return False
+                plain = cell.plain
+                width = (
+                    max(cell_len(line) for line in plain.split("\n"))
+                    if "\n" in plain else cell.cell_len
+                )
+                if width > widths[i]:
+                    widths[i] = width
+        for column, width in zip(columns, widths):
+            column.content_width = width
+        return True
 
 
 class CopyTable(AutoWidthTable):
@@ -41,3 +81,41 @@ class CopyTable(AutoWidthTable):
         if text:
             to_clipboard(self.app, text)
             self.app.notify("Cellule copiée", timeout=1.5)
+
+
+@dataclass
+class SortState:
+    """Tri par clic sur un en-tête, identique dans toutes les TUI :
+    1er clic croissant (▲), 2e décroissant (▼), 3e retour à l'ordre d'origine."""
+
+    column: Hashable | None = None
+    descending: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self.column is not None
+
+    def toggle(self, column: Hashable) -> None:
+        if self.column != column:
+            self.column, self.descending = column, False
+        elif not self.descending:
+            self.descending = True
+        else:
+            self.reset()
+
+    def reset(self) -> None:
+        self.column, self.descending = None, False
+
+    def label(self, title: str, column: Hashable) -> Text:
+        """En-tête de colonne, avec ▲/▼ si elle porte le tri ; Text : pas de markup."""
+        label = Text(title)
+        if self.column == column:
+            label.append(" ▼" if self.descending else " ▲")
+        return label
+
+    def sort(self, items: Iterable, key) -> list:
+        """`items` triés selon l'état (inchangés si aucun tri)."""
+        items = list(items)
+        if self.active:
+            items.sort(key=key, reverse=self.descending)
+        return items

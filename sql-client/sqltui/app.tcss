@@ -1,42 +1,5 @@
 /* Client SQL — complète common.tcss (styles partagés des TUI) */
 
-/* --- écran d'accueil (connexions) : bloc centré --- */
-ConnectionScreen {
-    align: center top;
-}
-
-#conn-page {
-    width: 90;
-    max-width: 100%;
-    /* toute la hauteur : la liste prend la place restante (et rétrécit sur un
-       petit terminal au lieu de pousser boutons et statut hors de l'écran) */
-    height: 1fr;
-    margin: 1 0;
-    padding: 1 2;
-    border: round $accent;
-}
-
-/* terminal bas (VERTICAL_BREAKPOINTS de ConnectionScreen) : marges et aide
-   retirées pour garder boutons et statut (progression, erreurs) à l'écran */
-ConnectionScreen.-short #conn-page {
-    margin: 0;
-    padding: 0 2;
-}
-
-ConnectionScreen.-short #conn-page .hint {
-    display: none;
-}
-
-#filter {
-    margin-bottom: 1;
-}
-
-/* hauteur souple : au moins 2 connexions visibles */
-#connections {
-    height: 1fr;
-    min-height: 4;
-}
-
 /* --- écran de requêtes --- */
 #main {
     height: 1fr;
@@ -51,10 +14,6 @@ ConnectionScreen.-short #conn-page .hint {
 #workspace {
     width: 1fr;
     padding: 1;
-}
-
-#tables {
-    height: 1fr;
 }
 
 .editor-area {
@@ -77,14 +36,8 @@ ConnectionScreen.-short #conn-page .hint {
     margin-top: 0;
 }
 
-/* plein écran (ctrl+f) : seuls les résultats, le statut et le pied de page */
-QueryScreen.-results-full #sidebar,
-QueryScreen.-results-full #query-title,
-QueryScreen.-results-full #query {
-    display: none;
-}
-
-QueryScreen.-results-full #workspace {
+/* plein écran (ctrl+f) : barre des tables et éditeur masqués (classe chrome) */
+QueryScreen.-fullscreen #workspace {
     padding: 0;
 }
 
@@ -121,7 +74,6 @@ ConnectionForm #dialog-buttons {
 }
 
 #form-status {
-    height: auto;
     color: $text-muted;
     margin-top: 1;
 }

@@ -11,7 +11,7 @@ from typing import Callable
 
 from rich.segment import Segment
 from rich.text import Text
-from textual import events, work
+from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -24,20 +24,34 @@ from textual.widgets import (
     Checkbox,
     DataTable,
     Footer,
-    Input,
-    Label,
     RichLog,
     Static,
     TabbedContent,
     TabPane,
-    Tabs,
-    TextArea,
     Tree,
 )
 from textual.widgets.tree import TreeNode
 from textual.worker import Worker, get_current_worker
 
-from tui_common import COMMON_CSS, BaseApp, ConfirmPrompt, CopyTable, call_ui, matches
+from tui_common import (
+    COMMON_CSS,
+    FULLSCREEN_BINDING,
+    TAB_BINDINGS,
+    BaseApp,
+    ConfirmPrompt,
+    CopyTable,
+    CountLabel,
+    FilterInput,
+    FilterKeys,
+    FullscreenMixin,
+    SortState,
+    StatusLine,
+    TextViewer,
+    call_ui,
+    matches,
+    page_header,
+    switch_tab,
+)
 
 from . import engine
 from .engine import Container, DockerError, Image, LogPurge, Network, Snapshot, Stack, Volume
@@ -156,16 +170,17 @@ def _count(n: int) -> str:
 STANDALONE = "(hors compose)"
 
 
-class LogScreen(Screen):
+class LogScreen(FullscreenMixin, Screen):
     """Logs d'un conteneur ou d'une stack, suivis en continu (`docker logs -f`)."""
 
     BINDINGS = [
         Binding("escape", "close", "Retour"),
         Binding("f9", "close", "Retour", show=False),
-        Binding("ctrl+f", "toggle_follow", "Suivre"),
+        Binding("ctrl+t", "toggle_follow", "Suivre"),
         Binding("ctrl+l", "clear", "Effacer"),
         Binding("ctrl+a", "copy_all", "Tout copier"),
         Binding("ctrl+k", "purge", "Purger"),
+        FULLSCREEN_BINDING,
     ]
 
     # au-delà, copie refusée : OSC 52 fait transiter le texte (en base64) par le
@@ -194,21 +209,19 @@ class LogScreen(Screen):
         self._purging = False
 
     def compose(self) -> ComposeResult:
-        kind = "stack" if isinstance(self._target, Stack) else "conteneur"
-        with Vertical(id="page"):
-            yield Label(Text(f"Logs — {kind} {self._target.name}"), classes="title")
-            with Horizontal(classes="button-bar"):
-                yield Button("← Retour", id="back")
+        with Vertical(classes="page"):
+            yield from page_header(f"Logs — {_describe(self._target)}")
+            with Horizontal(classes="button-bar chrome"):
                 yield Checkbox("Suivre", True, id="follow")
-                yield Button("Effacer", id="clear")
-                yield Button("Tout copier", id="copy-all")
+                yield Button("Effacer", action="screen.clear")
+                yield Button("Tout copier", action="screen.copy_all")
                 # purge des fichiers de logs : conteneur seulement, action destructrice en dernier
                 if isinstance(self._target, Container):
-                    yield Button("Purger", variant="error", id="purge")
+                    yield Button("Purger", variant="error", action="screen.purge")
             yield SelectableLog(
                 id="log-output", max_lines=5_000, markup=False, highlight=False, classes="framed"
             )
-            yield Static("", id="status")
+            yield StatusLine(hide_empty=True)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -223,10 +236,11 @@ class LogScreen(Screen):
             engine.stop_logs(self._proc)
 
     def _set_status(self, text: str) -> None:
-        status = self.query_one("#status", Static)
-        status.update(Text(text))
         # vide = masquée, pour rendre sa ligne (et sa marge) aux logs
-        status.display = bool(text)
+        self.query_one(StatusLine).set_text(text)
+
+    def fullscreen_target(self):
+        return self.query_one(RichLog)
 
     @work(thread=True, exclusive=True, group="logs")
     def _stream(self) -> None:
@@ -294,16 +308,6 @@ class LogScreen(Screen):
         if event.value:
             log.scroll_end(animate=False)
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "clear":
-            self.action_clear()
-        elif event.button.id == "copy-all":
-            self.action_copy_all()
-        elif event.button.id == "purge":
-            self.action_purge()
-        elif event.button.id == "back":
-            self.action_close()
-
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # purge : conteneur seulement (masquée du pied de page pour une stack)
         if action == "purge":
@@ -318,7 +322,8 @@ class LogScreen(Screen):
         self.query_one(RichLog).clear()
 
     def action_close(self) -> None:
-        self.app.pop_screen()
+        if not self.leave_fullscreen():
+            self.app.pop_screen()
 
     # --- copie de tous les logs ---------------------------------------------------
     def action_copy_all(self) -> None:
@@ -419,20 +424,20 @@ class LogScreen(Screen):
         self.app.notify(exc.tail(6), title="Purge des logs", severity="error", timeout=8)
 
 
-class InspectOutput(TextArea):
-    """Sortie de `docker inspect` ; sans sélection, ctrl+shift+c copie tout le JSON."""
+def _describe(target: Container | Stack) -> str:
+    """« stack web » / « conteneur web-db-1 »."""
+    kind = "stack" if isinstance(target, Stack) else "conteneur"
+    return f"{kind} {target.name}"
 
-    def copy_text(self) -> str:
-        return self.text
 
-
-class InspectScreen(Screen):
+class InspectScreen(FullscreenMixin, Screen):
     """`docker inspect` d'un conteneur ou des conteneurs d'une stack."""
 
     BINDINGS = [
         Binding("escape", "close", "Retour"),
         Binding("f4", "close", "Retour", show=False),
         Binding("f5", "reload", "Actualiser"),
+        FULLSCREEN_BINDING,
     ]
 
     def __init__(self, target: Container | Stack):
@@ -440,24 +445,23 @@ class InspectScreen(Screen):
         self._target = target
 
     def compose(self) -> ComposeResult:
-        kind = "stack" if isinstance(self._target, Stack) else "conteneur"
-        with Vertical(id="page"):
-            yield Label(Text(f"Inspect — {kind} {self._target.name}"), classes="title")
-            with Horizontal(classes="button-bar"):
-                yield Button("← Retour", id="back")
-                yield Button("Actualiser", id="reload")
-            yield InspectOutput(
-                id="inspect-output", read_only=True, show_line_numbers=True, classes="framed"
-            )
-            yield Static("", id="status")
+        with Vertical(classes="page"):
+            yield from page_header(f"Inspect — {_describe(self._target)}")
+            with Horizontal(classes="button-bar chrome"):
+                yield Button("Actualiser", action="screen.reload")
+            yield TextViewer(id="inspect-output", show_line_numbers=True, classes="framed")
+            yield StatusLine()
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one(InspectOutput).focus()
+        self.query_one(TextViewer).focus()
         self.action_reload()
 
     def _set_status(self, text: str) -> None:
-        self.query_one("#status", Static).update(Text(text))
+        self.query_one(StatusLine).set_text(text)
+
+    def fullscreen_target(self):
+        return self.query_one(TextViewer)
 
     @work(thread=True, exclusive=True, group="inspect")
     def _load(self) -> None:
@@ -470,22 +474,16 @@ class InspectScreen(Screen):
         call_ui(self, self._show, output)
 
     def _show(self, output: str) -> None:
-        self.query_one(InspectOutput).load_text(output)
+        self.query_one(TextViewer).load_text(output)
         self._set_status("✓ ctrl+shift+c copie la sélection, ou tout le JSON sans sélection")
-
-    # --- évènements / actions ---------------------------------------------------
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "reload":
-            self.action_reload()
-        elif event.button.id == "back":
-            self.action_close()
 
     def action_reload(self) -> None:
         self._set_status("⏳ docker inspect…")
         self._load()
 
     def action_close(self) -> None:
-        self.app.pop_screen()
+        if not self.leave_fullscreen():
+            self.app.pop_screen()
 
 
 class ContainerTree(Tree):
@@ -498,37 +496,24 @@ class ContainerTree(Tree):
         return node.data.name
 
 
-class FilterPane(Vertical):
+class FilterPane(FilterKeys, Vertical):
     """Onglet avec champ filtre au-dessus d'une liste (tableau ou arbre).
 
-    Même comportement que les filtres des clients HTTP/SQL : ↑↓ depuis le
-    champ déplacent le curseur, Suppr en fin de saisie supprime, une frappe
-    sur la liste est redirigée vers le champ.
+    Même comportement que les filtres des clients HTTP/SQL (FilterKeys) ;
+    Entrée dans le champ passe sur la liste.
     """
 
     placeholder = "filtrer…"
 
     def compose_filter(self) -> ComposeResult:
-        # select_on_focus=False : sinon la lettre redirigée depuis la liste
-        # est sélectionnée au focus puis écrasée par la suivante
-        yield Input(placeholder=self.placeholder, classes="filter", select_on_focus=False)
+        yield FilterInput(self.placeholder)
 
     @property
-    def filter_input(self) -> Input:
-        return self.query_one(".filter", Input)
-
-    @property
-    def list_widget(self) -> DataTable | Tree:
-        raise NotImplementedError
-
-    def filter_terms(self) -> list[str]:
-        return self.filter_input.value.lower().split()
+    def filter_input(self) -> FilterInput:
+        return self.query_one(FilterInput)
 
     def focus_filter(self) -> None:
         self.filter_input.focus()
-
-    def clear_filter(self) -> None:
-        self.filter_input.value = ""
 
     def refresh_view(self, filter_changed: bool = False) -> None:
         """Réaffiche la liste selon le filtre.
@@ -540,41 +525,17 @@ class FilterPane(Vertical):
     def action_delete(self) -> None:
         """Suppression de l'élément sous le curseur."""
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        event.stop()
+    def filter_changed(self) -> None:
         self.refresh_view(filter_changed=True)
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        # Entrée dans le filtre : on passe sur la liste
-        event.stop()
+    def filter_submitted(self) -> None:
         self.list_widget.focus()
 
-    def on_key(self, event: events.Key) -> None:
-        widget = self.list_widget
-        focused = self.screen.focused
-        if focused is self.filter_input and event.key in ("up", "down"):
-            if event.key == "up":
-                widget.action_cursor_up()
-            else:
-                widget.action_cursor_down()
-            event.stop()
-        elif (
-            focused is self.filter_input and event.key == "delete"
-            and self.filter_input.cursor_position >= len(self.filter_input.value)
-        ):
-            # onglet affiché, pas forcément celui-ci : juste après un changement
-            # d'onglet, le focus peut encore être dans le filtre de l'ancien
-            self.screen.action_delete()
-            event.stop()
-        # frappe d'un caractère sur la liste : redirigée vers le filtre
-        # (sauf espace, qui plie/déplie une stack)
-        elif (
-            focused is widget and event.is_printable
-            and event.character and event.key != "space"
-        ):
-            self.filter_input.focus()
-            self.filter_input.insert_text_at_cursor(event.character)
-            event.stop()
+    def filter_delete(self) -> bool:
+        # onglet affiché, pas forcément celui-ci : juste après un changement
+        # d'onglet, le focus peut encore être dans le filtre de l'ancien
+        self.screen.action_delete()
+        return True
 
 
 class ResourcePane(FilterPane):
@@ -594,17 +555,17 @@ class ResourcePane(FilterPane):
         self._items: list = []
         # éléments affichés (après filtre), dans l'ordre des lignes
         self._visible: list = []
-        # tri par clic sur l'en-tête : (index de colonne, décroissant) ; None = ordre docker
-        self._sort: tuple[int, bool] | None = None
+        # tri par clic sur l'en-tête (index de colonne) ; aucun = ordre docker
+        self._sort = SortState()
 
     def compose(self) -> ComposeResult:
         yield from self.compose_filter()
         yield CopyTable(cursor_type="cell", zebra_stripes=True, classes="resource-table framed")
         # même ordre que les autres TUI : action destructrice en dernier
-        with Horizontal(classes="button-bar pane-buttons"):
-            yield Button("Actualiser", classes="reload")
-            yield Button("Supprimer", variant="error", classes="delete")
-        yield Static("", classes="pane-count")
+        with Horizontal(classes="button-bar pane-buttons chrome"):
+            yield Button("Actualiser", action="screen.reload")
+            yield Button("Supprimer", variant="error", action="screen.delete")
+        yield CountLabel()
 
     def on_mount(self) -> None:
         self._add_columns()
@@ -613,9 +574,7 @@ class ResourcePane(FilterPane):
         """En-têtes, avec ▲/▼ sur la colonne triée."""
         table = self.list_widget
         for i, (title, width) in enumerate(self.columns):
-            if self._sort is not None and self._sort[0] == i:
-                title = f"{title} {'▼' if self._sort[1] else '▲'}"
-            table.add_column(title, width=width)
+            table.add_column(self._sort.label(title, i), width=width)
 
     @property
     def list_widget(self) -> CopyTable:
@@ -666,16 +625,15 @@ class ResourcePane(FilterPane):
         column = table.cursor_column
         old_row = table.cursor_row
         scroll = (table.scroll_x, table.scroll_y)
-        terms = self.filter_terms()
+        terms = self.filter_input.terms
         if filter_changed and terms:
             current_key = None
         rows = [(item, self.cells(item)) for item in self._items]
         found = [(item, cells) for item, cells in rows if matches(self.filter_text(item, cells), terms)]
-        if self._sort is not None:
-            sort_column, reverse = self._sort
-            found.sort(
-                key=lambda row: self.sort_value(row[0], sort_column, row[1]), reverse=reverse
-            )
+        column_sorted = self._sort.column
+        found = self._sort.sort(
+            found, key=lambda row: self.sort_value(row[0], column_sorted, row[1])
+        )
         self._visible = [item for item, _ in found]
         # colonnes recréées : leur libellé porte l'indicateur de tri
         table.clear(columns=True)
@@ -698,9 +656,7 @@ class ResourcePane(FilterPane):
                 # hauteur virtuelle recalculée (au prochain idle), sinon il serait
                 # borné à 0, puis on ne défile que si le curseur est hors de vue
                 table.call_after_refresh(self._restore_scroll, *scroll)
-        self.query_one(".pane-count", Static).update(
-            f"{len(self._visible)} / {len(self._items)} {self.plural}"
-        )
+        self.query_one(CountLabel).show_count(len(self._visible), len(self._items), self.plural)
 
     def _restore_scroll(self, x: float, y: float) -> None:
         table = self.list_widget
@@ -711,21 +667,8 @@ class ResourcePane(FilterPane):
     def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
         # 1er clic : croissant, 2e : décroissant, 3e : retour à l'ordre de docker
         event.stop()
-        column = event.column_index
-        if self._sort is None or self._sort[0] != column:
-            self._sort = (column, False)
-        elif not self._sort[1]:
-            self._sort = (column, True)
-        else:
-            self._sort = None
+        self._sort.toggle(event.column_index)
         self.refresh_view()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        if event.button.has_class("delete"):
-            self.action_delete()
-        elif event.button.has_class("reload"):
-            self.screen.action_reload()
 
     def action_delete(self) -> None:
         item = self.selected()
@@ -871,14 +814,14 @@ class ContainersPane(FilterPane):
             yield Static("", id="container-detail", classes="framed")
         # raccourcis affichés dans le pied de page, comme dans les autres TUI ;
         # action destructrice (Down) en dernier
-        with Horizontal(classes="button-bar pane-buttons"):
-            yield Button("Up", variant="success", id="up")
-            yield Button("Stop", variant="warning", id="stop")
-            yield Button("Logs", id="logs")
-            yield Button("Inspect", id="inspect")
-            yield Button("Actualiser", classes="reload")
-            yield Button("Down", variant="error", id="down")
-        yield Static("", classes="pane-count")
+        with Horizontal(classes="button-bar pane-buttons chrome"):
+            yield Button("Up", variant="success", action="screen.container('up')")
+            yield Button("Stop", variant="warning", action="screen.container('stop')")
+            yield Button("Logs", action="screen.container('logs')")
+            yield Button("Inspect", action="screen.container('inspect')")
+            yield Button("Actualiser", action="screen.reload")
+            yield Button("Down", variant="error", action="screen.container('down')")
+        yield CountLabel()
 
     def on_mount(self) -> None:
         tree = self.list_widget
@@ -909,7 +852,7 @@ class ContainersPane(FilterPane):
     def refresh_view(self, filter_changed: bool = False) -> None:
         if self._snapshot is None:
             return
-        terms = self.filter_terms()
+        terms = self.filter_input.terms
         filtering = bool(terms)
         self._remember_collapsed()
         self._filtering = filtering
@@ -950,8 +893,8 @@ class ContainersPane(FilterPane):
             self._focus(keep, None if filter_changed else old_line)
         total = len(self._snapshot.containers)
         running = sum(c.state == "running" for c in self._snapshot.containers)
-        self.query_one(".pane-count", Static).update(
-            f"{shown} / {total} conteneur(s) — {running} actif(s)"
+        self.query_one(CountLabel).show_count(
+            shown, total, "conteneur(s)", f" — {running} actif(s)"
         )
 
     def _focus(self, key: str | None, fallback_line: int | None = None) -> None:
@@ -999,13 +942,6 @@ class ContainersPane(FilterPane):
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         event.stop()
         self.refresh_view()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-        if event.button.id in ("up", "stop", "down", "logs", "inspect"):
-            self.run_action(event.button.id)
-        elif event.button.has_class("reload"):
-            self.screen.action_reload()
 
     # --- actions -------------------------------------------------------------
     def action_delete(self) -> None:
@@ -1066,7 +1002,6 @@ class ContainersPane(FilterPane):
             self.app.notify(
                 "Sélectionne une stack compose ou un conteneur", severity="warning"
             )
-
 
     def _runs_tui(self, data: Stack | Container) -> bool:
         """Vrai si la stack ou le conteneur est celui qui exécute cette TUI."""
@@ -1153,8 +1088,8 @@ def _stack_detail(s: Stack) -> Text:
     return text
 
 
-class DockerScreen(Screen):
-    """Écran principal plein écran : un onglet par type de ressource."""
+class DockerScreen(FullscreenMixin, Screen):
+    """Écran principal : un onglet par type de ressource."""
 
     BINDINGS = [
         Binding("f5", "reload", "Actualiser"),
@@ -1164,13 +1099,18 @@ class DockerScreen(Screen):
         Binding("f9", "container('logs')", "Logs"),
         Binding("f4", "container('inspect')", "Inspect"),
         Binding("delete", "delete", "Supprimer"),
-        Binding("escape", "clear_filter", "Effacer filtre"),
-        Binding("ctrl+pagedown", "next_tab(1)", "Onglet suivant"),
-        Binding("ctrl+pageup", "next_tab(-1)", "Onglet précédent"),
+        Binding("escape", "escape", "Effacer filtre"),
+        FULLSCREEN_BINDING,
+        *TAB_BINDINGS,
     ]
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="page"):
+        with Vertical(classes="page"):
+            yield from page_header(
+                "Docker TUI",
+                "Tape pour filtrer · ↑↓ pour choisir · Suppr pour supprimer "
+                "· ctrl+PgPréc/PgSuiv pour changer d'onglet",
+            )
             with TabbedContent(id="tabs"):
                 with TabPane("Conteneurs", id="tab-containers"):
                     yield ContainersPane(id="containers-pane")
@@ -1180,7 +1120,7 @@ class DockerScreen(Screen):
                     yield NetworksPane(id="networks-pane")
                 with TabPane("Volumes", id="tab-volumes"):
                     yield VolumesPane(id="volumes-pane")
-            yield Static("", id="status")
+            yield StatusLine()
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1192,7 +1132,10 @@ class DockerScreen(Screen):
         return pane.query_one(FilterPane)
 
     def _set_status(self, text: str) -> None:
-        self.query_one("#status", Static).update(Text(text))
+        self.query_one(StatusLine).set_text(text)
+
+    def fullscreen_target(self):
+        return self.active_pane().list_widget
 
     # --- chargement ----------------------------------------------------------
     def action_reload(self) -> None:
@@ -1268,19 +1211,16 @@ class DockerScreen(Screen):
     def action_delete(self) -> None:
         self.active_pane().action_delete()
 
-    def action_clear_filter(self) -> None:
+    def action_escape(self) -> None:
+        """Échap : quitte le plein écran, sinon vide le filtre de l'onglet affiché."""
+        if self.leave_fullscreen():
+            return
         pane = self.active_pane()
         pane.clear_filter()
         pane.focus_filter()
 
     def action_next_tab(self, step: int) -> None:
-        # actions natives des onglets : `TabbedContent.active = …` modifié deux
-        # fois de suite perd parfois le 2e changement
-        tabs = self.query_one("#tabs", TabbedContent).query_one(Tabs)
-        if step > 0:
-            tabs.action_next_tab()
-        else:
-            tabs.action_previous_tab()
+        switch_tab(self.query_one("#tabs", TabbedContent), step)
 
 
 class DockerTui(BaseApp):

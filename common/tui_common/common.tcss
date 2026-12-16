@@ -34,6 +34,60 @@ Screen {
     border: round $primary-darken-2;
 }
 
+/* --- écran d'accueil (HomeScreen) : bloc centré ------------------------- */
+.home-screen {
+    align: center top;
+}
+
+.home {
+    width: 90;
+    max-width: 100%;
+    /* toute la hauteur : la liste prend la place restante (et rétrécit sur un
+       petit terminal au lieu de pousser boutons et statut hors de l'écran) */
+    height: 1fr;
+    margin: 1 0;
+    padding: 1 2;
+    border: round $accent;
+}
+
+/* terminal bas : marges et aide retirées pour garder boutons et statut à l'écran */
+.home-screen.-short .home {
+    margin: 0;
+    padding: 0 2;
+}
+
+.home-screen.-short .hint {
+    display: none;
+}
+
+/* --- écran de travail pleine largeur ------------------------------------ */
+.page {
+    height: 1fr;
+    padding: 1;
+}
+
+/* --- listes filtrables (FilterKeys) ------------------------------------- */
+.filter {
+    margin-bottom: 1;
+}
+
+/* hauteur souple : au moins 2 éléments visibles */
+.list {
+    height: 1fr;
+    min-height: 4;
+}
+
+.count {
+    height: auto;
+    color: $text-muted;
+}
+
+/* --- plein écran (ctrl+f, FullscreenMixin) ------------------------------ */
+.-fullscreen .chrome {
+    display: none;
+}
+
+/* --- boutons ------------------------------------------------------------ */
 /* rangée de boutons de même largeur, alignée sur les bords du bloc */
 .button-row {
     height: auto;
@@ -60,6 +114,11 @@ Screen {
     margin: 0 1 0 0;
 }
 
+/* min-width par défaut (16) réduit : les barres doivent tenir en 80 colonnes */
+.button-bar Button {
+    min-width: 8;
+}
+
 /* --- fenêtres modales ------------------------------------------------- */
 ModalScreen {
     align: center middle;
@@ -81,4 +140,19 @@ ModalScreen {
 
 #dialog-buttons Button {
     margin: 0 1 0 0;
+}
+
+/* fenêtre large (collage d'une commande, d'un JSON, historique…) */
+#dialog.wide {
+    width: 90%;
+    max-width: 140;
+    /* zone de 14 lignes au plus, réduite pour garder les boutons visibles en 80x24 */
+    height: 100%;
+    max-height: 29;
+}
+
+/* liste de choix d'une modale (ChoicePrompt) */
+#choices {
+    height: auto;
+    max-height: 16;
 }

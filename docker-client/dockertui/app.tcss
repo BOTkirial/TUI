@@ -1,10 +1,5 @@
 /* Client Docker — complète common.tcss (styles partagés des TUI) */
 
-#page {
-    height: 1fr;
-    padding: 1;
-}
-
 #tabs {
     height: 1fr;
 }
@@ -15,10 +10,6 @@ TabPane {
 
 FilterPane {
     height: 1fr;
-}
-
-.filter {
-    margin-bottom: 1;
 }
 
 /* filtre + case « En route uniquement » de l'onglet Conteneurs */
@@ -56,25 +47,9 @@ FilterPane {
     margin-top: 1;
 }
 
-/* min-width par défaut (16) : à 80 colonnes, les 6 boutons de l'onglet
-   Conteneurs débordaient et « Down » (destructif) sortait de l'écran */
-.pane-buttons Button {
-    min-width: 8;
-}
-
-.pane-count {
-    height: auto;
-    color: $text-muted;
-}
-
 /* --- écrans Logs / Inspect --- */
-#page > .button-bar {
+.page > .button-bar {
     margin: 1 0;
-}
-
-/* largeur minimale réduite : à 80 colonnes, « Purger » sortait de l'écran */
-LogScreen .button-bar Button {
-    min-width: 8;
 }
 
 #log-output, #inspect-output {
@@ -87,6 +62,6 @@ LogScreen .button-bar Button {
 }
 
 /* écran Logs : pas de marge sous le journal, la place va aux lignes */
-LogScreen #page {
-    padding-bottom: 0;
+LogScreen .page {
+    padding: 1 1 0 1;
 }

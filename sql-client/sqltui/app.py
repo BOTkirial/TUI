@@ -11,13 +11,12 @@ from decimal import Decimal
 
 from rich.text import Text
 from textual import work
-from textual.worker import get_current_worker
 from textual.app import ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.coordinate import Coordinate
 from textual.message import Message
-from textual.screen import ModalScreen, Screen
+from textual.screen import Screen
 from textual.widgets import (
     Button,
     Checkbox,
@@ -27,17 +26,30 @@ from textual.widgets import (
     Label,
     OptionList,
     Select,
-    Static,
-    TextArea,
 )
+from textual.worker import get_current_worker
 
 from tui_common import (
     COMMON_CSS,
+    FULLSCREEN_BINDING,
     BaseApp,
     ConfirmPrompt,
     CopyTable,
+    CountLabel,
+    Dialog,
+    DiscardGuard,
+    FilterInput,
+    FilterKeys,
+    FullscreenMixin,
+    HomeScreen,
+    PickList,
+    SortState,
+    StatusLine,
+    SubmitTextArea,
     call_ui,
+    cancel_button,
     matches,
+    page_header,
     to_clipboard,
 )
 
@@ -49,6 +61,7 @@ from .connections import (
 )
 from .drivers import ColumnSource, Database, QueryResult, RowInsert, RowUpdate, TableRef
 from .dumpcmd import dump_command, restore_command
+from .history import HistoryEntry, QueryHistory, delete_history, rename_history
 
 DRIVERS = list(DEFAULT_PORTS)
 # champs du tunnel SSH, actifs seulement si la case « Tunnel SSH » est cochée
@@ -59,31 +72,8 @@ NULL_STYLE = "dim italic"
 # lignes conservées et affichées au plus par résultat : au-delà, le tableau fige
 # l'interface (le pilote, lui, reçoit tout le résultat en mémoire)
 MAX_ROWS = 10_000
-
-
-class PickList(OptionList):
-    """Liste de choix sans retour circulaire en bout de liste (comme les arbres
-    et tableaux des autres TUI ; OptionList repart du début par défaut)."""
-
-    def action_cursor_up(self) -> None:
-        if self.highlighted is None or self.highlighted > 0:
-            super().action_cursor_up()
-
-    def action_cursor_down(self) -> None:
-        if self.highlighted is None or self.highlighted < self.option_count - 1:
-            super().action_cursor_down()
-
-
-def _fill_list(options: OptionList, labels: list[str]) -> None:
-    """Remplace le contenu d'une liste et surligne le premier élément.
-
-    OptionList plutôt que ListView : pas un widget monté par élément, le filtre
-    reste fluide avec des milliers de tables.
-    """
-    options.clear_options()
-    # Text : un nom contenant `[` ne doit pas être lu comme du markup
-    options.add_options(Text(label) for label in labels)
-    options.highlighted = 0 if labels else None
+# opération en cours (enregistrement, suppression, changement de base)
+BUSY = "Opération en cours, réessaie dans un instant"
 
 
 def _to_text(value) -> str:
@@ -138,7 +128,7 @@ def _cell(value, edited: bool = False) -> Text:
     return Text(_to_text(value), style=EDITED_STYLE if edited else "")
 
 
-class ConnectionForm(ModalScreen[Connection | None]):
+class ConnectionForm(Dialog[Connection]):
     """Formulaire de création ou de modification d'une connexion."""
 
     def __init__(self, existing: Connection | None = None):
@@ -203,10 +193,10 @@ class ConnectionForm(ModalScreen[Connection | None]):
                         classes="hint",
                     )
             with Horizontal(id="dialog-buttons"):
-                yield Button("Enregistrer", variant="primary", id="ok")
-                yield Button("Tester", id="test")
-                yield Button("Annuler", id="cancel")
-            yield Static("", id="form-status")
+                yield Button("Enregistrer", variant="primary", id="ok", action="screen.submit")
+                yield Button("Tester", id="test", action="screen.test")
+                yield cancel_button()
+            yield StatusLine(id="form-status")
 
     def on_mount(self) -> None:
         self._toggle_ssh_fields()
@@ -221,17 +211,9 @@ class ConnectionForm(ModalScreen[Connection | None]):
         for selector in SSH_FIELDS:
             self.query_one(selector, Input).disabled = not enabled
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "ok":
-            self._submit()
-        elif event.button.id == "test":
-            self._start_test()
-        else:
-            self.dismiss(None)
-
     def on_input_submitted(self, event: Input.Submitted) -> None:
         # Entrée dans n'importe quel champ = Enregistrer
-        self._submit()
+        self.action_submit()
 
     def _read_form(self, require_name: bool = True) -> Connection | None:
         """Construit une Connection depuis les champs, None si saisie invalide."""
@@ -285,7 +267,7 @@ class ConnectionForm(ModalScreen[Connection | None]):
             return None
         return port
 
-    def _submit(self) -> None:
+    def action_submit(self) -> None:
         conn = self._read_form()
         if conn is None:
             return
@@ -299,9 +281,9 @@ class ConnectionForm(ModalScreen[Connection | None]):
         self.dismiss(conn)
 
     def _set_status(self, text: str) -> None:
-        self.query_one("#form-status", Static).update(Text(text))
+        self.query_one("#form-status", StatusLine).set_text(text)
 
-    def _start_test(self) -> None:
+    def action_test(self) -> None:
         conn = self._read_form(require_name=False)
         if conn is None:
             return
@@ -322,20 +304,15 @@ class ConnectionForm(ModalScreen[Connection | None]):
         call_ui(self, self._set_status, "✓ Connexion réussie")
 
 
-class ConnectionScreen(Screen):
-    """Écran plein d'accueil : gestion et choix de la connexion."""
-
-    # classe -short sur un terminal bas (moins de 30 lignes) : mise en page compacte
-    VERTICAL_BREAKPOINTS = [(0, "-short"), (30, "-tall")]
+class ConnectionScreen(FilterKeys, HomeScreen):
+    """Écran d'accueil : gestion et choix de la connexion."""
 
     BINDINGS = [
         Binding("ctrl+n", "new", "Nouvelle"),
-        # priority : sinon ctrl+e (fin de ligne) est capturé par le champ filtre
-        Binding("ctrl+e", "edit", "Modifier", priority=True),
+        Binding("f2", "edit", "Modifier"),
+        Binding("f5", "reload", "Actualiser"),
         Binding("delete", "delete", "Supprimer"),
         Binding("escape", "clear_filter", "Effacer filtre"),
-        Binding("down", "cursor_down", show=False),
-        Binding("up", "cursor_up", show=False),
     ]
 
     def __init__(self) -> None:
@@ -344,118 +321,78 @@ class ConnectionScreen(Screen):
         self._visible: list[Connection] = []
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="conn-page"):
-            yield Label("SQL TUI — Connexions", classes="title")
-            yield Label(
-                "Tape pour filtrer · ↑↓ pour choisir · Entrée pour connecter · Suppr pour supprimer",
-                classes="hint",
+        with Vertical(classes="home"):
+            yield from page_header(
+                "SQL TUI — Connexions",
+                "Tape pour filtrer · ↑↓ pour choisir · Entrée pour se connecter · Suppr pour supprimer",
             )
-            # select_on_focus=False : sinon la lettre redirigée depuis la liste
-            # est sélectionnée au focus puis écrasée par la suivante
-            yield Input(placeholder="filtrer les connexions…", id="filter", select_on_focus=False)
-            yield PickList(id="connections", classes="framed")
+            yield FilterInput("filtrer les connexions…", id="filter")
+            yield PickList(id="connections", classes="framed list")
+            yield CountLabel()
             with Horizontal(classes="button-row"):
-                yield Button("Nouvelle", id="new", variant="success")
-                yield Button("Connecter", id="connect", variant="primary")
-                yield Button("Modifier", id="edit")
-                yield Button("Supprimer", id="delete", variant="error")
+                yield Button("Nouvelle", variant="success", action="screen.new")
+                yield Button("Connecter", variant="primary", action="screen.connect")
+                yield Button("Modifier", action="screen.edit")
+                yield Button("Actualiser", action="screen.reload")
+                yield Button("Supprimer", variant="error", action="screen.delete")
             with Horizontal(classes="button-row"):
-                yield Button("Import DBeaver", id="dbeaver")
-            yield Static("", id="status")
+                yield Button("Import DBeaver", action="screen.import_dbeaver")
+            yield StatusLine()
         yield Footer()
+
+    @property
+    def filter_input(self) -> FilterInput:
+        return self.query_one("#filter", FilterInput)
+
+    @property
+    def list_widget(self) -> PickList:
+        return self.query_one("#connections", PickList)
 
     def on_mount(self) -> None:
         self._refresh_connections()
-        self.query_one("#filter", Input).focus()
+        self.filter_input.focus()
 
-    # --- helpers ---------------------------------------------------------
-    def _refresh_connections(self) -> None:
-        terms = self.query_one("#filter", Input).value.lower().split()
-        self._visible = [c for c in self.app.store.connections if matches(c.label(), terms)]
-        _fill_list(self.query_one("#connections", OptionList), [c.label() for c in self._visible])
+    # --- liste -------------------------------------------------------------
+    def _refresh_connections(self, keep: str | None = None, index: int = 0) -> None:
+        """Reconstruit la liste filtrée ; curseur sur la connexion `keep` si elle est
+        affichée, sinon sur la ligne `index`."""
+        terms = self.filter_input.terms
+        connections = self.app.store.connections
+        self._visible = [c for c in connections if matches(c.label(), terms)]
+        names = [c.name for c in self._visible]
+        if keep in names:
+            index = names.index(keep)
+        self.list_widget.set_labels((c.label() for c in self._visible), highlight=index)
+        self.query_one(CountLabel).show_count(len(self._visible), len(connections), "connexion(s)")
+
+    def filter_changed(self) -> None:
+        self._refresh_connections()
+
+    def filter_delete(self) -> bool:
+        self.action_delete()
+        return True
 
     def _selected_connection(self) -> Connection | None:
-        index = self.query_one("#connections", OptionList).highlighted
+        index = self.list_widget.highlighted
         if index is not None and 0 <= index < len(self._visible):
             return self._visible[index]
         return None
 
     def _set_status(self, text: str) -> None:
-        # Text : les messages d'erreur des pilotes ne sont pas du markup
-        self.query_one("#status", Static).update(Text(text))
+        self.query_one(StatusLine).set_text(text)
 
     def dump_target(self) -> tuple[Connection, str] | None:
         """Connexion et base visées par les commandes dump/restauration de la palette."""
         conn = self._selected_connection()
         return (conn, conn.database) if conn else None
 
-    # --- évènements ------------------------------------------------------
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        handlers = {
-            "new": self.action_new,
-            "connect": self._connect_selected,
-            "edit": self.action_edit,
-            "delete": self.action_delete,
-            "dbeaver": self._import_dbeaver,
-        }
-        handler = handlers.get(event.button.id or "")
-        if handler:
-            handler()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        # Entrée / clic sur une connexion = se connecter
-        self._connect_selected()
-
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "filter":
-            self._refresh_connections()
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        # Entrée dans le filtre = se connecter à la connexion sélectionnée
-        if event.input.id == "filter":
-            self._connect_selected()
-
-    def on_key(self, event) -> None:
-        filter_input = self.query_one("#filter", Input)
-        # Suppr dans le filtre : supprime la connexion s'il n'y a rien à effacer à droite
-        if (
-            self.focused is filter_input and event.key == "delete"
-            and filter_input.cursor_position >= len(filter_input.value)
-        ):
-            self.action_delete()
-            event.stop()
-        # frappe d'un caractère sur la liste : on la redirige vers le filtre
-        elif (
-            self.focused is self.query_one("#connections", OptionList)
-            and event.is_printable and event.character
-        ):
-            filter_input.focus()
-            filter_input.insert_text_at_cursor(event.character)
-            event.stop()
-
-    # --- actions ---------------------------------------------------------
-    def action_cursor_down(self) -> None:
-        self.query_one("#connections", OptionList).action_cursor_down()
-
-    def action_cursor_up(self) -> None:
-        self.query_one("#connections", OptionList).action_cursor_up()
-
-    def action_clear_filter(self) -> None:
-        self.query_one("#filter", Input).value = ""
-
     def _select_by_name(self, name: str) -> None:
         """Rafraîchit la liste puis y sélectionne `name` (vide le filtre s'il la masque)."""
-        self._refresh_connections()
-        names = [c.name for c in self._visible]
-        if name not in names:
+        self._refresh_connections(keep=name)
+        if all(c.name != name for c in self._visible):
             # connexion masquée par le filtre : on le vide sans relancer Changed
-            filter_input = self.query_one("#filter", Input)
-            with filter_input.prevent(Input.Changed):
-                filter_input.value = ""
-            self._refresh_connections()
-            names = [c.name for c in self._visible]
-        if name in names:
-            self.query_one("#connections", OptionList).highlighted = names.index(name)
+            self.filter_input.set_quietly("")
+            self._refresh_connections(keep=name)
 
     def _save_store(self, change, *args) -> bool:
         """Applique `change(*args)` au fichier de connexions ; False (avec alerte) si échec."""
@@ -465,6 +402,22 @@ class ConnectionScreen(Screen):
             self.app.notify(f"Enregistrement des connexions impossible : {exc}", severity="error")
             return False
         return True
+
+    # --- évènements ------------------------------------------------------
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        # Entrée / clic sur une connexion = se connecter
+        self.action_connect()
+
+    # --- actions ---------------------------------------------------------
+    def action_clear_filter(self) -> None:
+        self.clear_filter()
+
+    def action_reload(self) -> None:
+        """Relit connections.json (modifié à la main ou par une autre instance)."""
+        current = self._selected_connection()
+        if self.app.load_store():
+            self._refresh_connections(keep=current.name if current else None)
+            self._set_status(f"✓ {len(self.app.store.connections)} connexion(s) relue(s)")
 
     def action_new(self) -> None:
         def done(conn: Connection | None) -> None:
@@ -485,6 +438,11 @@ class ConnectionScreen(Screen):
         def done(conn: Connection | None) -> None:
             if conn is None or not self._save_store(self.app.store.replace, original.name, conn):
                 return
+            try:
+                # l'historique des requêtes suit le renommage
+                rename_history(original.name, conn.name)
+            except OSError as exc:
+                self.app.notify(f"Historique non renommé : {exc}", severity="warning")
             self._select_by_name(conn.name)
             self.app.notify(f"Connexion « {conn.name} » modifiée")
 
@@ -500,20 +458,19 @@ class ConnectionScreen(Screen):
         def done(confirmed: bool | None) -> None:
             if not confirmed or not self._save_store(self.app.store.remove, conn.name):
                 return
-            index = self.query_one("#connections", OptionList).highlighted or 0
-            self._refresh_connections()
+            try:
+                delete_history(conn.name)
+            except OSError as exc:
+                self.app.notify(f"Historique non supprimé : {exc}", severity="warning")
             # curseur sur la connexion suivante (sinon la précédente), pas en tête de liste
-            if self._visible:
-                self.query_one("#connections", OptionList).highlighted = min(
-                    index, len(self._visible) - 1
-                )
+            self._refresh_connections(index=self.list_widget.highlighted or 0)
             self.app.notify(f"Connexion « {conn.name} » supprimée")
 
         self.app.push_screen(
             ConfirmPrompt(f"Supprimer la connexion « {conn.name} » ?", "Supprimer"), done
         )
 
-    def _connect_selected(self) -> None:
+    def action_connect(self) -> None:
         conn = self._selected_connection()
         if conn is None:
             self.app.notify("Sélectionne une connexion", severity="warning")
@@ -547,7 +504,7 @@ class ConnectionScreen(Screen):
         self.app.call_from_thread(self.app.open_query, db, tables, databases)
         call_ui(self, self._set_status, "")
 
-    def _import_dbeaver(self) -> None:
+    def action_import_dbeaver(self) -> None:
         workspace = os.environ.get("DBEAVER_WORKSPACE")
         try:
             imported = dbeaver.import_connections(workspace)
@@ -569,31 +526,9 @@ class ConnectionScreen(Screen):
             )
             return
         if self._save_store(self.app.store.add, *new):
-            self._refresh_connections()
+            self._refresh_connections(keep=new[0].name)
             ignored = f", {skipped} ignorée(s) (nom déjà présent)" if skipped else ""
             self.app.notify(f"{len(new)} connexion(s) importée(s) de DBeaver{ignored}")
-
-
-class SubmitTextArea(TextArea):
-    """Zone de texte : Entrée valide, shift+Entrée insère un saut de ligne."""
-
-    # priority : passe avant la gestion native d'Entrée par TextArea ;
-    # alt+Entrée / ctrl+j = repli pour les terminaux qui ne distinguent
-    # pas shift+Entrée d'Entrée
-    BINDINGS = [
-        Binding("enter", "submit", show=False, priority=True),
-        Binding("shift+enter,alt+enter,ctrl+j", "newline", show=False, priority=True),
-    ]
-
-    class Submitted(Message):
-        """Validation du contenu (exécution de la requête, saisie d'une cellule)."""
-
-    def action_submit(self) -> None:
-        self.post_message(self.Submitted())
-
-    def action_newline(self) -> None:
-        # remplace la sélection éventuelle, comme une frappe normale
-        self.replace("\n", *self.selection)
 
 
 @dataclass
@@ -603,10 +538,8 @@ class CellValue:
     value: str | None
 
 
-class CellEditor(ModalScreen[CellValue | None]):
+class CellEditor(Dialog[CellValue]):
     """Édition d'une cellule du résultat ; renvoie None si annulé."""
-
-    BINDINGS = [Binding("escape", "cancel", "Annuler")]
 
     def __init__(self, source: ColumnSource, value: str | None, is_default: bool = False):
         super().__init__()
@@ -628,39 +561,114 @@ class CellEditor(ModalScreen[CellValue | None]):
             )
             yield SubmitTextArea(self._value or "", id="cell-value", classes="framed")
             with Horizontal(id="dialog-buttons"):
-                yield Button("Valider", variant="primary", id="ok")
-                yield Button("NULL", id="null")
-                yield Button("Annuler", id="cancel")
+                yield Button("Valider", variant="primary", id="ok", action="screen.submit")
+                yield Button("NULL", id="null", action="screen.set_null")
+                yield cancel_button()
 
     def on_mount(self) -> None:
         editor = self.query_one("#cell-value", SubmitTextArea)
         editor.focus()
         editor.select_all()
 
-    def _validate(self) -> None:
+    def action_submit(self) -> None:
         text = self.query_one("#cell-value", SubmitTextArea).text
         # NULL / DEFAULT validé sans rien saisir : cellule inchangée, pas une chaîne vide
         self.dismiss(None if not text and self._value is None else CellValue(text))
 
+    def action_set_null(self) -> None:
+        self.dismiss(CellValue(None))
+
     def on_submit_text_area_submitted(self, event: SubmitTextArea.Submitted) -> None:
-        self._validate()
+        self.action_submit()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "ok":
-            self._validate()
-        elif event.button.id == "null":
-            self.dismiss(CellValue(None))
-        else:
-            self.dismiss(None)
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
+def _history_label(entry: HistoryEntry) -> Text:
+    """Requête sur une ligne (blancs compactés) précédée de sa date."""
+    label = Text(f"{entry.at}  ", style="dim")
+    label.append(" ".join(entry.sql.split()))
+    return label
+
+
+class HistoryPrompt(FilterKeys, Dialog[str]):
+    """Historique des requêtes d'une connexion ; résultat = requête à rappeler."""
+
+    BINDINGS = [Binding("delete", "delete", "Supprimer")]
+
+    def __init__(self, history: QueryHistory, title: str):
+        super().__init__()
+        self._history = history
+        self._title = title
+        self._visible: list[HistoryEntry] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog", classes="wide"):
+            yield Label(Text(f"Historique — {self._title}"), classes="section")
+            yield Label(
+                "Tape pour filtrer · Entrée pour reprendre la requête · Suppr pour l'oublier",
+                classes="hint",
+            )
+            yield FilterInput("filtrer l'historique…", id="history-filter")
+            yield PickList(id="history", classes="framed list")
+            yield CountLabel()
+            with Horizontal(id="dialog-buttons"):
+                yield Button("Reprendre", variant="primary", action="screen.submit")
+                yield Button("Supprimer", variant="error", action="screen.delete")
+                yield cancel_button()
+
+    @property
+    def filter_input(self) -> FilterInput:
+        return self.query_one("#history-filter", FilterInput)
+
+    @property
+    def list_widget(self) -> PickList:
+        return self.query_one("#history", PickList)
+
+    def on_mount(self) -> None:
+        self._refresh()
+        self.filter_input.focus()
+
+    def _refresh(self, index: int = 0) -> None:
+        terms = self.filter_input.terms
+        entries = self._history.entries
+        self._visible = [e for e in entries if matches(e.sql, terms)]
+        self.list_widget.set_labels((_history_label(e) for e in self._visible), highlight=index)
+        self.query_one(CountLabel).show_count(len(self._visible), len(entries), "requête(s)")
+
+    def _selected(self) -> HistoryEntry | None:
+        index = self.list_widget.highlighted
+        return self._visible[index] if index is not None and index < len(self._visible) else None
+
+    def filter_changed(self) -> None:
+        self._refresh()
+
+    def filter_delete(self) -> bool:
+        self.action_delete()
+        return True
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.action_submit()
+
+    def action_submit(self) -> None:
+        entry = self._selected()
+        if entry is not None:
+            self.dismiss(entry.sql)
+
+    def action_delete(self) -> None:
+        """Oublie la requête sélectionnée (sans confirmation : simple historique)."""
+        entry = self._selected()
+        if entry is None:
+            return
+        try:
+            self._history.remove(entry)
+        except OSError as exc:
+            self.app.notify(f"Historique non enregistré : {exc}", severity="error")
+        self._refresh(index=self.list_widget.highlighted or 0)
 
 
 class ResultsTable(CopyTable):
     """Tableau des résultats : Entrée / F2 édite la cellule courante, double-clic la copie."""
 
-    BINDINGS = [Binding("enter,f2", "edit_cell", "Éditer la cellule")]
+    BINDINGS = [Binding("enter,f2", "edit_cell", "Modifier la cellule")]
 
     class EditRequested(Message):
         def __init__(self, coordinate: Coordinate):
@@ -672,7 +680,7 @@ class ResultsTable(CopyTable):
             self.post_message(self.EditRequested(self.cursor_coordinate))
 
 
-class QueryScreen(Screen):
+class QueryScreen(FilterKeys, FullscreenMixin, Screen):
     """Écran de travail : tables, éditeur SQL et résultats."""
 
     BINDINGS = [
@@ -680,12 +688,12 @@ class QueryScreen(Screen):
         Binding("ctrl+s", "save", "Enregistrer"),
         Binding("ctrl+n", "new_row", "Nouvelle ligne"),
         Binding("delete", "delete_row", "Supprimer la ligne"),
-        # Échap : vide le filtre s'il est rempli, sinon retour aux connexions
-        Binding("escape", "escape", "Filtre / Connexions"),
+        # Échap : quitte le plein écran, sinon vide le filtre, sinon retour aux connexions
+        Binding("escape", "escape", "Retour"),
         Binding("ctrl+b", "databases", "Bases"),
-        Binding("ctrl+f", "toggle_fullscreen", "Plein écran"),
-        Binding("down", "cursor_down", show=False),
-        Binding("up", "cursor_up", show=False),
+        Binding("f3", "history", "Historique"),
+        Binding("f5", "reload", "Actualiser"),
+        FULLSCREEN_BINDING,
     ]
 
     def __init__(
@@ -708,39 +716,49 @@ class QueryScreen(Screen):
         self._edits: dict[tuple[int, int], str | None] = {}
         # lignes ajoutées (index dans _result.rows), insérées au prochain ctrl+s
         self._new_rows: set[int] = set()
-        # tri des résultats (clic sur un en-tête) : (colonne, décroissant)
-        self._sort: tuple[int, bool] | None = None
+        # tri des résultats (clic sur un en-tête), par index de colonne
+        self._sort = SortState()
         # enregistrement ou suppression en cours : les index de lignes doivent rester
         # valides, et la connexion ne doit être ni fermée ni changée de base entre-temps
         self._writing = False
         # changement de base en cours (ctrl+b puis Entrée sur une base)
         self._switching = False
-        # True une fois l'utilisateur averti que ses modifications seront perdues
-        self._discard_warned = False
+        self._discard = DiscardGuard(self)
+        self._history = QueryHistory(db.meta.name)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="main"):
-            with Vertical(id="sidebar"):
+            with Vertical(id="sidebar", classes="chrome"):
                 # connexion ouverte : rappelée en permanence (le statut est écrasé)
                 yield Label(Text(self._db.meta.name), classes="title")
                 yield Label("Tables", classes="section", id="sidebar-title")
-                yield Input(
-                    placeholder="filtrer les tables…", id="table-filter", select_on_focus=False
-                )
-                yield PickList(id="tables", classes="framed")
+                yield FilterInput("filtrer les tables…", id="table-filter")
+                yield PickList(id="tables", classes="framed list")
+                yield CountLabel()
             with Vertical(id="workspace"):
                 yield Label(
                     "Requête SQL  —  Entrée pour exécuter · shift+Entrée pour un saut de ligne",
-                    classes="section", id="query-title",
+                    classes="section chrome", id="query-title",
                 )
                 yield SubmitTextArea(
-                    "SELECT 1;", id="query", language="sql", classes="editor-area framed"
+                    "SELECT 1;", id="query", language="sql", classes="editor-area framed chrome"
                 )
                 yield ResultsTable(id="results", cursor_type="cell", classes="framed")
                 with Horizontal(id="status-bar"):
-                    yield Static("", id="status")
-                    yield Button("Plein écran", id="fullscreen", compact=True)
+                    yield StatusLine()
+                    yield Button(
+                        "Plein écran", id="fullscreen", compact=True,
+                        action="screen.toggle_fullscreen",
+                    )
         yield Footer()
+
+    @property
+    def filter_input(self) -> FilterInput:
+        return self.query_one("#table-filter", FilterInput)
+
+    @property
+    def list_widget(self) -> PickList:
+        return self.query_one("#tables", PickList)
 
     def on_mount(self) -> None:
         if self._choosing_db:
@@ -750,7 +768,11 @@ class QueryScreen(Screen):
             self._set_status(
                 f"✓ Connecté à {self._db.meta.name} — {len(self._tables)} table(s)"
             )
-        self.query_one("#table-filter", Input).focus()
+        try:
+            self._history.load()
+        except (OSError, ValueError) as exc:
+            self.app.notify(f"Historique illisible : {exc}", severity="warning")
+        self.filter_input.focus()
 
     def on_unmount(self) -> None:
         # hors du thread UI : la fermeture du tunnel SSH peut attendre le réseau
@@ -764,42 +786,29 @@ class QueryScreen(Screen):
         self._edit_cell(self._row_at(event.coordinate), event.coordinate.column)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        # clic sur une table -> SELECT prêt à l'emploi
+        # Entrée / clic sur une table -> SELECT prêt à l'emploi
         if event.option_list.id == "tables":
             self._open_table()
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "table-filter":
-            self._refresh_tables()
+    # --- barre latérale (tables ou bases) -----------------------------------
+    def filter_changed(self) -> None:
+        self._refresh_tables()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        # Entrée dans le filtre = ouvrir la table sélectionnée
-        if event.input.id == "table-filter":
-            self._open_table()
-
-    def on_key(self, event) -> None:
-        # frappe d'un caractère sur la liste : on la redirige vers le filtre
-        if self.focused is self.query_one("#tables", OptionList) and event.is_printable and event.character:
-            filter_input = self.query_one("#table-filter", Input)
-            filter_input.focus()
-            filter_input.insert_text_at_cursor(event.character)
-            event.stop()
-
-    # --- helpers ---------------------------------------------------------
-    def _refresh_tables(self) -> None:
-        terms = self.query_one("#table-filter", Input).value.lower().split()
+    def _refresh_tables(self, keep: str | None = None) -> None:
+        terms = self.filter_input.terms
         items = self._databases if self._choosing_db else self._tables
         self._visible = [t for t in items if matches(t, terms)]
-        _fill_list(self.query_one("#tables", OptionList), self._visible)
+        index = self._visible.index(keep) if keep in self._visible else 0
+        self.list_widget.set_labels(self._visible, highlight=index)
+        noun = "base(s)" if self._choosing_db else "table(s)"
+        self.query_one(CountLabel).show_count(len(self._visible), len(items), noun)
 
     def _set_sidebar(self, title: str, placeholder: str) -> None:
         """Bascule bases <-> tables : titre, filtre vidé, liste reconstruite."""
         self.query_one("#sidebar-title", Label).update(Text(title))
-        filter_input = self.query_one("#table-filter", Input)
-        filter_input.placeholder = placeholder
+        self.filter_input.placeholder = placeholder
         # sans relancer Changed : la liste est reconstruite juste après
-        with filter_input.prevent(Input.Changed):
-            filter_input.value = ""
+        self.filter_input.set_quietly("")
         self._refresh_tables()
 
     def _show_databases(self, databases: list[str]) -> None:
@@ -820,13 +829,13 @@ class QueryScreen(Screen):
 
     def _open_table(self) -> None:
         """Lance un SELECT sur la table sélectionnée (ou ouvre la base sélectionnée)."""
-        index = self.query_one("#tables", OptionList).highlighted
+        index = self.list_widget.highlighted
         if index is None or not 0 <= index < len(self._visible):
             return
         if self._choosing_db:
             name = self._visible[index]
             if self._writing or self._switching:
-                self.app.notify("Opération en cours, réessaie dans un instant", severity="warning")
+                self.app.notify(BUSY, severity="warning")
                 return
             if not self._db.table_refs_include_database:
                 # Postgres : les clés (schéma, table) du résultat viseraient la
@@ -840,7 +849,7 @@ class QueryScreen(Screen):
             self._use_database(name)
             return
         table = self._db.quote_table(self._visible[index])
-        self.query_one("#query", TextArea).text = f"SELECT * FROM {table} LIMIT 100;"
+        self.query_one("#query", SubmitTextArea).text = f"SELECT * FROM {table} LIMIT 100;"
         self.action_run()
 
     @work(thread=True, group="database")
@@ -867,6 +876,25 @@ class QueryScreen(Screen):
             return
         call_ui(self, self._show_databases, databases)
 
+    @work(thread=True, exclusive=True, group="database")
+    def _reload_tables(self, database: str) -> None:
+        try:
+            tables = self._db.list_tables()
+        except Exception as exc:
+            call_ui(self, self._set_status, f"✗ {exc}")
+            return
+        call_ui(self, self._tables_reloaded, database, tables)
+
+    def _tables_reloaded(self, database: str, tables: list[str]) -> None:
+        # base changée entre-temps : la liste lue n'est plus la bonne
+        if self._choosing_db or self._switching or database != self._database:
+            return
+        index = self.list_widget.highlighted
+        current = self._visible[index] if index is not None and index < len(self._visible) else None
+        self._tables = tables
+        self._refresh_tables(keep=current)
+        self._set_status(f"✓ {len(tables)} table(s) relue(s)")
+
     # --- actions ---------------------------------------------------------
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # Suppr : seulement sur le tableau de résultats (masqué du pied de page sinon)
@@ -874,58 +902,65 @@ class QueryScreen(Screen):
             return self._result is not None and self.focused is self.query_one("#results")
         return True
 
+    def fullscreen_target(self):
+        return self.query_one("#results", ResultsTable)
+
+    def fullscreen_changed(self, full: bool) -> None:
+        self.query_one("#fullscreen", Button).label = "Réduire" if full else "Plein écran"
+
     def action_databases(self) -> None:
         # plein écran : la barre latérale (liste des bases) doit redevenir visible
-        if self.has_class("-results-full"):
-            self.action_toggle_fullscreen()
+        self.leave_fullscreen()
         self._set_status("⏳ Lecture des bases…")
         self._load_databases()
+
+    def action_reload(self) -> None:
+        """Relit la liste des tables (ou des bases) de la barre latérale."""
+        if self._switching:
+            self.app.notify(BUSY, severity="warning")
+            return
+        if self._choosing_db:
+            self.action_databases()
+            return
+        self._set_status("⏳ Lecture des tables…")
+        self._reload_tables(self._database)
+
+    def action_history(self) -> None:
+        if not self._history.entries:
+            self.app.notify("Historique vide pour cette connexion")
+            return
+
+        def done(sql: str | None) -> None:
+            if sql is None:
+                return
+            editor = self.query_one("#query", SubmitTextArea)
+            editor.text = sql
+            self.leave_fullscreen()
+            editor.focus()
+            editor.move_cursor(editor.document.end)
+
+        self.app.push_screen(HistoryPrompt(self._history, self._db.meta.name), done)
 
     def action_back(self) -> None:
         # quitter l'écran ferme la connexion : pas au milieu d'un enregistrement
         if self._writing:
-            self.app.notify("Enregistrement en cours, réessaie dans un instant", severity="warning")
+            self.app.notify(BUSY, severity="warning")
             return
         if self._confirm_discard():
             self.app.pop_screen()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "fullscreen":
-            self.action_toggle_fullscreen()
-
-    def action_toggle_fullscreen(self) -> None:
-        """Résultats seuls à l'écran (barre des tables et éditeur masqués), ou retour."""
-        full = self.toggle_class("-results-full").has_class("-results-full")
-        self.query_one("#fullscreen", Button).label = "Réduire" if full else "Plein écran"
-        # le focus ne peut pas rester sur un widget masqué (filtre, éditeur)
-        if full:
-            self.query_one("#results", DataTable).focus()
-
     def action_escape(self) -> None:
-        # plein écran : Échap rétablit d'abord la vue complète
-        if self.has_class("-results-full"):
-            self.action_toggle_fullscreen()
-            return
-        filter_input = self.query_one("#table-filter", Input)
-        if filter_input.value:
-            filter_input.value = ""
-        else:
+        if not self.leave_fullscreen() and not self.clear_filter():
             self.action_back()
 
-    def action_cursor_down(self) -> None:
-        self.query_one("#tables", OptionList).action_cursor_down()
-
-    def action_cursor_up(self) -> None:
-        self.query_one("#tables", OptionList).action_cursor_up()
-
     def action_run(self) -> None:
-        editor = self.query_one("#query", TextArea)
+        editor = self.query_one("#query", SubmitTextArea)
         sql = editor.selected_text or editor.text
         if not sql.strip():
             return
         # le résultat affiché (index de lignes) est utilisé par l'écriture en cours
         if self._writing or self._switching:
-            self.app.notify("Opération en cours, réessaie dans un instant", severity="warning")
+            self.app.notify(BUSY, severity="warning")
             return
         if not self._confirm_discard():
             return
@@ -947,9 +982,14 @@ class QueryScreen(Screen):
             return
         # conversion en texte dans le worker, pas sur le thread UI
         cells = [[_cell(v) for v in row] for row in result.rows]
-        call_ui(self, self._query_done, result, cells)
+        call_ui(self, self._query_done, sql, result, cells)
 
-    def _query_done(self, result: QueryResult, cells: list[list[Text]]) -> None:
+    def _query_done(self, sql: str, result: QueryResult, cells: list[list[Text]]) -> None:
+        # requête exécutée (même si son résultat est écarté ci-dessous)
+        try:
+            self._history.add(sql)
+        except OSError as exc:
+            self.app.notify(f"Historique non enregistré : {exc}", severity="warning")
         # base changée pendant l'exécution : résultat (et ses clés) d'une autre base
         if self._switching or result.database != self._database:
             self._set_status("✗ Base changée pendant l'exécution, relance la requête")
@@ -957,12 +997,12 @@ class QueryScreen(Screen):
         self._show_result(result, cells)
 
     def _show_result(self, result: QueryResult, cells: list[list[Text]]) -> None:
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         table.clear(columns=True)
         self._result = result if result.columns else None
         self._edits.clear()
         self._new_rows.clear()
-        self._sort = None
+        self._sort.reset()
         self.refresh_bindings()
         if result.columns:
             self._add_columns(result)
@@ -978,21 +1018,16 @@ class QueryScreen(Screen):
             self._set_status(f"✓ {result.message}")
 
     def _add_columns(self, result: QueryResult) -> None:
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         # clés = index : survivent aux noms de colonnes en double
         for i, name in enumerate(result.columns):
-            # Text : un nom de colonne comme `[/]` ne doit pas être lu comme du markup
-            label = Text(name)
-            if self._sort and self._sort[0] == i:
-                label.append(" ▼" if self._sort[1] else " ▲")
-            table.add_column(label, key=str(i))
+            table.add_column(self._sort.label(name, i), key=str(i))
 
     def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
-        # clic sur un en-tête -> tri (bascule croissant/décroissant)
+        # clic sur un en-tête -> tri croissant, décroissant, puis ordre d'origine
         if event.data_table.id != "results" or self._result is None:
             return
-        col = int(event.column_key.value)
-        self._sort = (col, self._sort == (col, False))
+        self._sort.toggle(int(event.column_key.value))
         self._sort_results()
 
     def _sort_results(self) -> None:
@@ -1000,32 +1035,34 @@ class QueryScreen(Screen):
 
         Les clés de ligne (index dans `_result.rows`) ne changent pas : édition,
         suppression et enregistrement retrouvent leurs lignes après le tri.
+        Sans tri : ordre du résultat, lignes ajoutées en fin.
         """
         result = self._result
-        col, reverse = self._sort
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         # cellules déjà rendues (styles NULL / DEFAULT / modifiée) réutilisées telles quelles
         cells = {int(key.value): table.get_row(key) for key in table.rows}
+        order = sorted(cells)
+        col = self._sort.column
+        if col is not None:
+            def value(row: int):
+                if (row, col) in self._edits:
+                    return self._edits[(row, col)]
+                if row in self._new_rows:
+                    return None  # DEFAULT : rangée avec les NULL
+                return result.rows[row][col]
 
-        def value(row: int):
-            if (row, col) in self._edits:
-                return self._edits[(row, col)]
-            if row in self._new_rows:
-                return None  # DEFAULT : rangée avec les NULL
-            return result.rows[row][col]
-
-        values = {row: value(row) for row in sorted(cells)}
-        order = sorted(
-            (row for row, v in values.items() if v is not None),
-            key=lambda row: _sort_key(values[row]), reverse=reverse,
-        )
-        # NULL en fin de tableau quel que soit le sens
-        order += [row for row, v in values.items() if v is None]
+            values = {row: value(row) for row in order}
+            # NULL en fin de tableau quel que soit le sens
+            order = self._sort.sort(
+                (row for row in order if values[row] is not None),
+                key=lambda row: _sort_key(values[row]),
+            ) + [row for row in order if values[row] is None]
+        column = table.cursor_column
         table.clear(columns=True)
         self._add_columns(result)
         for row in order:
             table.add_row(*cells[row], key=str(row))
-        table.move_cursor(row=0, column=col)
+        table.move_cursor(row=0, column=column if col is None else col)
 
     # --- édition des résultats ---------------------------------------------
     def _edit_cell(self, row: int, col: int) -> None:
@@ -1062,8 +1099,8 @@ class QueryScreen(Screen):
                 self._edits.pop((row, col), None)
             else:
                 self._edits[(row, col)] = edit.value
-            self._discard_warned = False
-            self.query_one("#results", DataTable).update_cell(
+            self._discard.reset()
+            self.query_one("#results", ResultsTable).update_cell(
                 str(row), str(col),
                 _cell(edit.value if not unchanged else original, edited=not unchanged),
             )
@@ -1085,8 +1122,8 @@ class QueryScreen(Screen):
         row = len(result.rows)
         result.rows.append((None,) * len(result.columns))
         self._new_rows.add(row)
-        self._discard_warned = False
-        table = self.query_one("#results", DataTable)
+        self._discard.reset()
+        table = self.query_one("#results", ResultsTable)
         # colonnes calculées (hors table) : vides, non modifiables
         table.add_row(
             *(_default_cell() if source else Text("") for source in result.sources),
@@ -1103,17 +1140,17 @@ class QueryScreen(Screen):
         Clé de ligne = index : reste juste après le retrait d'une ligne du tableau
         (l'entrée de `_result.rows` est alors simplement inutilisée).
         """
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         return int(table.coordinate_to_cell_key(coordinate).row_key.value)
 
     def action_delete_row(self) -> None:
         """Retire une ligne ajoutée, ou supprime en base la ligne courante (après confirmation)."""
         result = self._result
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         if result is None or not table.row_count:
             return
         if self._writing:
-            self.app.notify("Enregistrement en cours, réessaie dans un instant", severity="warning")
+            self.app.notify(BUSY, severity="warning")
             return
         row = self._row_at(table.cursor_coordinate)
         if row in self._new_rows:
@@ -1176,7 +1213,7 @@ class QueryScreen(Screen):
         """Retire la ligne du tableau et ses modifications en attente."""
         for cell in [cell for cell in self._edits if cell[0] == row]:
             del self._edits[cell]
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         coordinate = table.cursor_coordinate
         table.remove_row(str(row))
         # curseur sur la ligne suivante (ou la précédente en fin de tableau)
@@ -1199,15 +1236,11 @@ class QueryScreen(Screen):
 
     def _confirm_discard(self) -> bool:
         """Faut-il continuer malgré des modifications non enregistrées ? (avertit une fois)"""
-        if not (self._edits or self._new_rows) or self._discard_warned:
-            return True
-        self._discard_warned = True
-        self.app.notify(
+        return self._discard.allow(
+            bool(self._edits or self._new_rows),
             f"{self._pending_label()} non enregistrée(s) : ctrl+s pour enregistrer, "
             "ou recommence pour les abandonner",
-            severity="warning",
         )
-        return False
 
     def _build_inserts(
         self, result: QueryResult, edits: dict, new_rows: list[int]
@@ -1250,7 +1283,7 @@ class QueryScreen(Screen):
             self.app.notify("Aucune modification à enregistrer")
             return
         if self._writing:
-            self.app.notify("Enregistrement en cours, réessaie dans un instant", severity="warning")
+            self.app.notify(BUSY, severity="warning")
             return
         self._writing = True
         edits = dict(self._edits)
@@ -1297,7 +1330,7 @@ class QueryScreen(Screen):
             result.rows[row] = tuple(values)
         if self._result is not result:
             return
-        table = self.query_one("#results", DataTable)
+        table = self.query_one("#results", ResultsTable)
         self._new_rows -= inserted.keys()
         for row in inserted:
             for col in editable:
@@ -1321,8 +1354,7 @@ class QueryScreen(Screen):
             )
 
     def _set_status(self, text: str) -> None:
-        # Text : les messages d'erreur des pilotes ne sont pas du markup
-        self.query_one("#status", Static).update(Text(text))
+        self.query_one(StatusLine).set_text(text)
 
     def dump_target(self) -> tuple[Connection, str] | None:
         """Connexion et base visées par les commandes dump/restauration de la palette."""
@@ -1338,6 +1370,11 @@ class SqlTui(BaseApp):
         self.store = ConnectionStore()
 
     def on_mount(self) -> None:
+        self.load_store()
+        self.push_screen(ConnectionScreen())
+
+    def load_store(self) -> bool:
+        """(Re)lit le fichier des connexions ; False (avec alerte) s'il est illisible."""
         try:
             self.store.load()
         except (OSError, ValueError, TypeError, AttributeError) as exc:
@@ -1349,13 +1386,23 @@ class SqlTui(BaseApp):
             self.notify(
                 f"{self.store.path} illisible ({exc}) — {kept}", severity="error", timeout=15
             )
-        self.push_screen(ConnectionScreen())
+            return False
+        return True
 
     def get_system_commands(self, screen):
         yield from super().get_system_commands(screen)
+        if isinstance(screen, ConnectionScreen):
+            yield SystemCommand(
+                "Import DBeaver", "Importer les connexions de DBeaver",
+                screen.action_import_dbeaver,
+            )
         if isinstance(screen, QueryScreen):
             yield SystemCommand(
                 "Connexions", "Revenir à l'écran des connexions", screen.action_back
+            )
+            yield SystemCommand(
+                "Historique", "Requêtes déjà exécutées sur cette connexion (F3)",
+                screen.action_history,
             )
         if isinstance(screen, (ConnectionScreen, QueryScreen)):
             yield SystemCommand(

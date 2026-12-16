@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+
+from tui_common import write_private
 
 # pilotes supportés -> port par défaut
 DEFAULT_PORTS = {"postgres": 5432, "mysql": 3306, "mariadb": 3306}
@@ -69,34 +69,20 @@ class ConnectionStore:
     def backup(self) -> Path:
         """Copie le fichier (illisible) avant qu'une sauvegarde ne l'écrase."""
         target = self.path.with_name(self.path.name + ".bak")
-        shutil.copyfile(self.path, target)
-        os.chmod(target, 0o600)  # mots de passe en clair, comme l'original
+        # créée d'emblée en 0600 (mots de passe en clair, comme l'original) : une
+        # copie puis chmod la laisserait un instant lisible par tous
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(self.path.read_bytes())
+        os.chmod(target, 0o600)  # .bak préexistant aux droits plus larges
         return target
 
     def save(self) -> None:
-        """Écriture atomique (fichier temporaire puis renommage), lisible du seul propriétaire.
-
-        Le fichier contient les mots de passe en clair ; une écriture interrompue
-        (disque plein, arrêt) ne doit pas laisser un fichier tronqué.
-        """
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        """Écriture atomique, lisible du seul propriétaire : le fichier contient les
+        mots de passe en clair, et une écriture interrompue (disque plein, arrêt)
+        ne doit pas laisser un fichier tronqué."""
         data = json.dumps([asdict(c) for c in self.connections], indent=2, ensure_ascii=False)
-        # même dossier : os.replace reste un renommage atomique ; mkstemp crée en 0600
-        fd, tmp = tempfile.mkstemp(
-            dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        write_private(self.path, data, dir_mode=0o700)
 
     def _put(self, old_name: str, connection: Connection) -> None:
         # remplace `old_name` en conservant sa position, sinon ajoute en fin

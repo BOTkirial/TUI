@@ -14,12 +14,13 @@ Format dotenv simple :
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .httpfile import HttpRequest
+from tui_common import write_private
+
+from .httpfile import HttpRequest, walk_dir
 
 ENV_PREFIX = ".env."
 
@@ -57,16 +58,15 @@ def valid_env_name(name: str) -> bool:
 
 def load_envs_dir(directory: str | Path) -> list[EnvFile]:
     """Tous les `.env.*` du répertoire des requêtes (hors dossiers cachés)."""
-    base = Path(directory)
     envs: list[EnvFile] = []
-    if base.is_dir():
-        for path in sorted(base.rglob(f"{ENV_PREFIX}*")):
-            rel = path.parent.relative_to(base)
-            if not path.is_file() or any(p.startswith(".") for p in rel.parts):
-                continue
-            name = path.name[len(ENV_PREFIX):]
-            if valid_env_name(name):
-                envs.append(EnvFile(name, "" if rel.as_posix() == "." else rel.as_posix()))
+    for folder, _, filenames in walk_dir(directory):
+        for filename in filenames:
+            name = filename[len(ENV_PREFIX):]
+            if (
+                filename.startswith(ENV_PREFIX) and valid_env_name(name)
+                and (Path(directory) / folder / filename).is_file()
+            ):
+                envs.append(EnvFile(name, folder))
     return envs
 
 
@@ -155,11 +155,8 @@ def serialize_env(variables: dict[str, str]) -> str:
 
 
 def write_env_text(path: Path, text: str) -> None:
-    """Écrit un `.env` ; un nouveau fichier est créé en 0600 (secrets)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+    """Écrit un `.env` (secrets) : atomique, lisible du seul propriétaire (0600)."""
+    write_private(path, text)
 
 
 def used_variables(request: HttpRequest) -> list[str]:

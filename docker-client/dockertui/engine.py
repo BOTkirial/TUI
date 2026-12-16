@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 # labels posés par docker compose sur ses conteneurs
@@ -313,7 +314,7 @@ def _ports(ports: dict) -> str:
     return ", ".join(shown)
 
 
-def _images(containers: list[Container]) -> list[Image]:
+def _images(containers: list[Container], listing: list[dict]) -> list[Image]:
     users: dict[str, list[str]] = {}
     for c in containers:
         # ID court de `image ls` = 12 premiers caractères du sha256
@@ -328,11 +329,11 @@ def _images(containers: list[Container]) -> list[Image]:
             created_at=d.get("CreatedAt", ""),
             used_by=users.get(d["ID"], []),
         )
-        for d in _json_lines(run("image", "ls", "--format", "{{json .}}"))
+        for d in listing
     ]
 
 
-def _networks(containers: list[Container]) -> list[Network]:
+def _networks(containers: list[Container], listing: list[dict]) -> list[Network]:
     users: dict[str, list[str]] = {}
     for c in containers:
         for name in c.networks:
@@ -345,20 +346,20 @@ def _networks(containers: list[Container]) -> list[Network]:
             scope=d.get("Scope", ""),
             containers=users.get(d["Name"], []),
         )
-        for d in _json_lines(run("network", "ls", "--format", "{{json .}}"))
+        for d in listing
     ]
     networks.sort(key=lambda n: (not n.builtin, n.name))
     return networks
 
 
-def _volumes(containers: list[Container]) -> list[Volume]:
+def _volumes(containers: list[Container], listing: list[dict]) -> list[Volume]:
     uses: dict[str, list[VolumeUse]] = {}
     for c in containers:
         for m in c.mounts:
             if m.type == "volume":
                 uses.setdefault(m.source, []).append(VolumeUse(c.name, m.destination))
     volumes = []
-    for d in _json_lines(run("volume", "ls", "--format", "{{json .}}")):
+    for d in listing:
         # `volume ls` renvoie les labels en une seule chaîne « k=v,k=v »
         labels = dict(
             item.partition("=")[::2] for item in (d.get("Labels") or "").split(",") if item
@@ -393,12 +394,22 @@ def own_container_id() -> str:
 
 
 def snapshot() -> Snapshot:
-    containers = _inspect_containers()
+    """État complet du démon. Les commandes docker sont lancées en parallèle
+    (chacune coûte surtout le démarrage du CLI) : le temps d'un rechargement est
+    celui de la plus lente, pas leur somme."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        containers = pool.submit(_inspect_containers)
+        listings = {
+            kind: pool.submit(run, kind, "ls", "--format", "{{json .}}")
+            for kind in ("image", "network", "volume")
+        }
+        found = containers.result()
+        lines = {kind: _json_lines(future.result()) for kind, future in listings.items()}
     return Snapshot(
-        containers=containers,
-        images=_images(containers),
-        networks=_networks(containers),
-        volumes=_volumes(containers),
+        containers=found,
+        images=_images(found, lines["image"]),
+        networks=_networks(found, lines["network"]),
+        volumes=_volumes(found, lines["volume"]),
     )
 
 

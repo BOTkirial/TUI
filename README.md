@@ -88,11 +88,24 @@ cd workspace/sql  && sql-tui
 
 ## Raccourcis communs
 
-| Touche         | Action                               |
-|----------------|--------------------------------------|
-| souris         | sélection → **copie auto**           |
-| `ctrl+shift+c` | copier la sélection                  |
-| `ctrl+q`       | quitter                              |
+Une touche a le même sens dans les trois TUI ; le pied de page affiche ceux de
+l'écran courant, `ctrl+p` ouvre la palette (commandes moins fréquentes).
+
+| Touche                 | Action                                                        |
+|------------------------|---------------------------------------------------------------|
+| souris                 | sélection → **copie auto**                                    |
+| `ctrl+shift+c`         | copier la sélection (sans sélection : cellule / élément courant) |
+| frappe sur une liste   | filtre (tous les mots, sans casse) ; ↑↓ depuis le champ       |
+| `Échap`                | listes d'accueil : vider le filtre · autres écrans : **Retour** (quitte d'abord le plein écran) |
+| `ctrl+n`               | nouveau (requête, connexion, ligne)                           |
+| `Entrée` / `F2`        | ouvrir / modifier                                             |
+| `Suppr`                | supprimer (confirmé)                                          |
+| `F5`                   | actualiser (relire le disque, les tables, l'état Docker)      |
+| `ctrl+r`               | exécuter / envoyer                                            |
+| `ctrl+s`               | enregistrer                                                   |
+| `ctrl+f`               | **plein écran** de la zone principale (résultats, réponse, logs, inspect) |
+| `ctrl+PgUp`/`ctrl+PgDn`| onglet précédent / suivant                                    |
+| `ctrl+q`               | quitter                                                       |
 
 ---
 
@@ -100,13 +113,14 @@ cd workspace/sql  && sql-tui
 
 - Requêtes dans **`workspace/http/requests/`** : un fichier `.http` par requête
   (nom du fichier = nom affiché), **sous-dossiers affichés en arbre**.
-  « Nouvelle » demande `dossier/nom`, `ctrl+s` sauve, `F5` relit le disque
+  « Nouvelle » demande `dossier/nom`, `ctrl+s` enregistre, `F5` relit le disque
   (fichiers modifiés dans un éditeur — écrase les modifications non sauvées).
 - **Écran d'accueil « Requêtes »** au lancement : arbre filtrable (sur `dossier/nom`,
   plusieurs mots possibles ; ↑↓ pour choisir, Entrée pour ouvrir, Échap pour vider),
-  boutons Nouvelle (`ctrl+n`) / Ouvrir / Import curl (`ctrl+o`) / Actualiser (`F5`).
-- **Écran de la requête** : édition, envoi (`ctrl+r`), fuzzing (`ctrl+f`), sauvegarde
-  (`ctrl+s`). Échap revient à la liste (avertit une fois si des modifications ne sont
+  boutons Nouvelle (`ctrl+n`) / Ouvrir / Actualiser (`F5`) / Supprimer (`Suppr`) ;
+  imports curl (`ctrl+o`) et Postman depuis la fenêtre « Nouvelle » ou la palette.
+- **Écran de la requête** : édition, envoi (`ctrl+r`), fuzzing (`ctrl+g`), sauvegarde
+  (`ctrl+s`), plein écran de l'onglet affiché (`ctrl+f`). Échap revient à la liste (avertit une fois si des modifications ne sont
   pas sauvées ; les résultats de fuzzing ne sont pas conservés).
 - **Import curl** (« Copier en tant que cURL ») → crée le `.http`, **credentials conservés**.
 - **Fuzzing** via balises + listes lues dans `workspace/http/fuzz/`.
@@ -139,12 +153,12 @@ Credentials (`Authorization`, `Cookie`) conservés **en clair** dans le `.http`.
 
 ### Résultats de fuzzing (onglet « Fuzzing »)
 
-- **Clic sur un en-tête = tri** (re-clic inverse ; `↑`/`↓`), numérique sur statut/temps/taille.
+- **Clic sur un en-tête = tri** ▲, re-clic ▼, 3e clic = ordre d'envoi ; numérique sur statut/temps/taille.
 - **Champ de recherche** filtrant sur le **corps de la réponse**, **debouncé** (250 ms).
 - **Clic sur une ligne** = détail complet de la réponse (URL, statut, en-têtes, corps),
   mapping conservé même après tri/filtre.
 
-Raccourcis — liste : `ctrl+n` nouvelle · `ctrl+o` import curl · `F5` actualiser · requête : `ctrl+r` envoyer · `ctrl+f` fuzzer · `ctrl+s` sauver · Échap retour.
+Raccourcis — liste : `ctrl+n` nouvelle · `ctrl+o` import curl · `ctrl+e` export Postman · `F5` actualiser · `Suppr` supprimer · requête : `ctrl+r` envoyer · `ctrl+g` fuzzer · `ctrl+s` enregistrer · `ctrl+f` plein écran · Échap retour.
 
 ---
 
@@ -152,6 +166,7 @@ Raccourcis — liste : `ctrl+n` nouvelle · `ctrl+o` import curl · `F5` actuali
 
 - **Écran d'accueil « Connexions »** au lancement : choisis ou crée une connexion,
   puis « Connecter » (ou Entrée) ouvre l'écran de requêtes. Échap y revient.
+  `ctrl+n` nouvelle, `F2` modifier, `F5` relire `connections.json`, `Suppr` supprimer.
 - **Nouvelle connexion** : bouton « Nouvelle » → formulaire (nom, driver, hôte,
   port, base, utilisateur, mot de passe). Stockées dans `workspace/sql/connections/`
   (Docker, ignoré par git — mots de passe en clair) ou `~/.config/sqltui/` (pip).
@@ -159,6 +174,15 @@ Raccourcis — liste : `ctrl+n` nouvelle · `ctrl+o` import curl · `F5` actuali
 - Moteurs : **PostgreSQL**, **MySQL**, **MariaDB**.
 
 Clic sur une table → `SELECT * … LIMIT 100`. `ctrl+r` exécute (la sélection si présente).
+`ctrl+b` change de base, `F5` relit la liste des tables, `ctrl+f` met les résultats
+en plein écran, clic sur un en-tête = tri ▲ / ▼ / aucun.
+
+### Historique des requêtes
+
+Chaque requête exécutée avec succès est mémorisée par connexion (à côté de
+`connections.json`, dossier `history/`). **`F3`** ouvre l'historique : filtre,
+Entrée reprend la requête dans l'éditeur, `Suppr` retire une entrée. Renommer ou
+supprimer une connexion fait suivre (ou supprime) son historique.
 
 ### Éditer les résultats
 
@@ -201,12 +225,14 @@ les autres TUI : frappe redirigée, ↑↓ depuis le champ, Échap pour vider) :
 - **Volumes** : stack, **chemin sur disque**, conteneurs qui le montent et **point
   de montage** ; suppression.
 
-`F5` actualise, double-clic (ou `ctrl+shift+c`) copie la cellule courante.
+`F5` actualise, double-clic (ou `ctrl+shift+c`) copie la cellule courante, clic
+sur un en-tête trie (▲ / ▼ / ordre de Docker), `ctrl+f` met la liste en plein écran.
+Sur un conteneur ou une stack : **Logs** (`F9` — `ctrl+t` suivre, `ctrl+a` tout copier,
+`ctrl+k` purger les lignes antérieures à hier, `ctrl+f` plein écran) et **Inspect**
+(`F4`). Échap revient à la liste.
 `compose up` relit les fichiers compose à leur **chemin hôte** : `$HOME` est monté
 au même chemin (lecture seule) : une stack dont les fichiers sont hors de `$HOME`
 ne peut pas être relancée (`up`) depuis la TUI, Stop/Down fonctionnent toujours.
 Les stacks qui construisent leurs images (`build:`) doivent avoir été construites
 depuis l'hôte (buildx n'est pas embarqué). Attention : `Down`
 sur la stack `tui-tools` arrête la TUI elle-même.
-# TUI
-# TUI
