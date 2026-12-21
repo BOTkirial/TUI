@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import httpx
 from rich.text import Text
 from textual import events, work
 from textual.app import ComposeResult, SystemCommand
@@ -51,6 +52,7 @@ from tui_common import (
     StatusLine,
     TextViewer,
     cancel_button,
+    copy_host_path,
     matches,
     page_header,
     switch_tab,
@@ -77,11 +79,14 @@ from .httpfile import (
     METHODS,
     HttpRequest,
     delete_request,
+    delete_request_folder,
+    folder_files,
     format_headers,
     invalid_header_lines,
     list_request_folders,
     load_requests_dir,
     parse_headers,
+    request_path,
     save_request,
     split_request_path,
 )
@@ -921,11 +926,18 @@ class RequestListScreen(FilterKeys, HomeScreen):
         self._set_status(f"✓ {len(saved)} requête(s) importée(s) depuis « {imported.name} »")
 
     def action_delete(self) -> None:
-        """Supprime (après confirmation) la requête ou l'environnement sous le curseur."""
+        """Supprime (après confirmation) la requête, l'environnement ou le dossier
+        sous le curseur."""
         node = self.list_widget.cursor_node
         item = node.data if node is not None else None
+        if isinstance(item, str) and item:
+            self._delete_folder(item)
+            return
         if not _leaf_key(item):
-            self.notify("Sélectionne une requête ou un environnement à supprimer", severity="warning")
+            self.notify(
+                "Sélectionne une requête, un environnement ou un dossier à supprimer",
+                severity="warning",
+            )
             return
         is_env = isinstance(item, EnvFile)
         noun = "l'environnement" if is_env else "la requête"
@@ -964,6 +976,76 @@ class RequestListScreen(FilterKeys, HomeScreen):
             ConfirmPrompt(f"Supprimer {noun} « {_leaf_path(item)} » ?", "Supprimer"),
             done,
         )
+
+    def _delete_folder(self, folder: str) -> None:
+        """Supprime (après confirmation) un dossier, ses sous-dossiers et tout
+        leur contenu, y compris les requêtes pas encore enregistrées."""
+        directory = self.app.requests_dir
+
+        def inside(f: str) -> bool:
+            return f == folder or f.startswith(f"{folder}/")
+
+        requests = [r for r in self.app.requests if inside(r.folder)]
+        envs = [e for e in self.app.envs if inside(e.folder)]
+        try:
+            files = folder_files(directory, folder)
+        except (OSError, ValueError) as exc:
+            self.notify(f"Suppression impossible : {exc}", severity="error")
+            return
+        # fichiers que l'arbre n'affiche pas (dossiers cachés, .http illisible…) :
+        # annoncés pour ne pas supprimer à l'aveugle
+        known = {request_path(directory, r.name, r.folder) for r in requests}
+        known |= {env_path(directory, e) for e in envs}
+        others = sum(f not in known for f in files)
+        parts = [f"{len(requests)} requête(s)"]
+        if envs:
+            parts.append(f"{len(envs)} environnement(s)")
+        if others:
+            parts.append(f"{others} autre(s) fichier(s)")
+
+        # curseur ensuite sur la 1re feuille affichée après le dossier (sinon avant)
+        leaves = [n.data for n in self._iter_nodes() if _leaf_key(n.data)]
+        start = next((k for k, i in enumerate(leaves) if inside(i.folder)), len(leaves))
+        following = [i for i in leaves[start:] if not inside(i.folder)]
+        neighbour = following[0] if following else (leaves[start - 1] if start else None)
+
+        def done(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            expanded = {f for f in self._expanded_folders() if not inside(f)}
+            try:
+                delete_request_folder(directory, folder)
+            except (OSError, ValueError) as exc:
+                # suppression partielle possible : l'arbre reflète le disque
+                self.notify(f"Suppression impossible : {exc}", severity="error")
+                self._load_requests(_leaf_key(neighbour), expanded)
+                return
+            self.app.requests = [r for r in self.app.requests if not inside(r.folder)]
+            self.app.envs = [e for e in self.app.envs if not inside(e.folder)]
+            self._show(neighbour, expanded)
+            self.notify(f"Dossier « {folder} » supprimé ({', '.join(parts)})")
+
+        self.app.push_screen(
+            ConfirmPrompt(
+                f"Supprimer le dossier « {folder} » et tout son contenu : "
+                f"{', '.join(parts)} ?",
+                "Supprimer",
+            ),
+            done,
+        )
+
+    def action_copy_path(self) -> None:
+        """Copie le chemin de l'élément sous le curseur (racine si aucun)."""
+        item = self._cursor_item()
+        directory = self.app.requests_dir
+        if isinstance(item, HttpRequest):
+            path = request_path(directory, item.name, item.folder)
+        elif isinstance(item, EnvFile):
+            path = env_path(directory, item)
+        else:
+            # nœud dossier (data = chemin relatif) ou arbre vide
+            path = directory / (item or "")
+        copy_host_path(self.app, path)
 
     def action_reload(self) -> None:
         """Relit les `.http` (modifiés par un éditeur externe) sans perdre la vue."""
@@ -1155,6 +1237,13 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         if self._discard.allow(self._current_request() != self._request, _UNSAVED):
             self.dismiss(self._request)
 
+    def action_copy_path(self) -> None:
+        req = self._request
+        path = request_path(self.app.requests_dir, req.name, req.folder)
+        if not path.exists():
+            self.notify("Requête pas encore enregistrée (ctrl+s)", severity="warning")
+        copy_host_path(self.app, path)
+
     def action_save(self) -> None:
         # le nom et le dossier (= chemin du fichier) restent ceux de la requête ouverte
         old = self._request
@@ -1254,7 +1343,7 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         response = self.query_one("#response", TextViewer)
         response.text = ""
         self._set_status(f"⏳ {request.method} {request.url}…")
-        result = await send_request(request, client=self.app.client)
+        result = await self.app.send(request)
         response.text = self._format_result(result)
         if result.error:
             self._set_status(f"✗ {result.error}")
@@ -1298,7 +1387,7 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
 
         async def run_one(idx, labels, request):
             async with sem:
-                result = await send_request(request, client=self.app.client)
+                result = await self.app.send(request)
             result.body = result.body[:_MAX_BODY_KEEP]
             label = ", ".join(f"{k}={v!r}" for k, v in labels.items())
             return FuzzRow(idx=idx, label=label, url=request.url, result=result)
@@ -1363,15 +1452,21 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
 
     # --- rendu -----------------------------------------------------------
     def _format_result(self, result: HttpResult) -> str:
+        warning = ""
+        if result.tls_unverified:
+            warning = "⚠ Certificat TLS non vérifié (palette ctrl+p pour réactiver)\n"
         if result.error:
-            return f"✗ Erreur : {result.error}"
+            hint = ""
+            if "CERTIFICATE_VERIFY_FAILED" in result.error:
+                hint = "\n\nCertificat refusé : palette ctrl+p « Désactiver la vérification TLS »"
+            return f"{warning}✗ Erreur : {result.error}{hint}"
         head = f"{result.status} {result.reason}   {result.elapsed_ms:.0f} ms   {result.size} octets"
         # redirections suivies : le statut affiché est celui de la dernière réponse
         redirects = "".join(f"↪ {r}\n" for r in result.redirects)
         body = result.body
         if len(body) > _MAX_BODY_SHOW:
             body = f"{body[:_MAX_BODY_SHOW]}\n\n… corps tronqué à l'affichage ({len(result.body)} caractères)"
-        return f"{redirects}{head}\n{'─' * len(head)}\n{format_headers(result.headers)}\n\n{body}"
+        return f"{warning}{redirects}{head}\n{'─' * len(head)}\n{format_headers(result.headers)}\n\n{body}"
 
 
 class HttpTui(BaseApp):
@@ -1396,6 +1491,9 @@ class HttpTui(BaseApp):
         # listes de fuzzing : un fichier .txt par liste
         self.fuzz_dir = Path(fuzz_dir) if fuzz_dir else Path(root) / "fuzz"
         self.fuzzer = Fuzzer.from_directory(self.fuzz_dir)
+        # bascule de la palette, pour la session : certificats auto-signés…
+        self.tls_verify = True
+        self._insecure_client: httpx.AsyncClient | None = None
 
     def on_mount(self) -> None:
         # client partagé par tous les envois (keep-alive entre deux ctrl+r)
@@ -1404,10 +1502,56 @@ class HttpTui(BaseApp):
 
     async def on_unmount(self) -> None:
         await self.client.aclose()
+        if self._insecure_client is not None:
+            await self._insecure_client.aclose()
+
+    async def send(self, request: HttpRequest) -> HttpResult:
+        """Envoie sur le client partagé, ou sur celui sans vérification TLS si
+        la palette l'a désactivée (état lu à chaque envoi)."""
+        if self.tls_verify:
+            return await send_request(request, client=self.client)
+        if self._insecure_client is None:
+            self._insecure_client = make_client(verify=False)
+        result = await send_request(request, client=self._insecure_client)
+        result.tls_unverified = True
+        return result
+
+    def toggle_tls_verify(self) -> None:
+        self.tls_verify = not self.tls_verify
+        if self.tls_verify:
+            self.notify("Vérification des certificats TLS réactivée", timeout=3)
+        else:
+            self.notify(
+                "Vérification des certificats TLS désactivée pour la session : "
+                "toute requête (et le fuzzing) accepte n'importe quel certificat",
+                severity="warning",
+            )
 
     def get_system_commands(self, screen):
         yield from super().get_system_commands(screen)
+        if self.tls_verify:
+            yield SystemCommand(
+                "Désactiver la vérification TLS",
+                "Accepter les certificats auto-signés / invalides (session, toutes les requêtes)",
+                self.toggle_tls_verify,
+            )
+        else:
+            yield SystemCommand(
+                "Réactiver la vérification TLS",
+                "Vérifier de nouveau les certificats des serveurs",
+                self.toggle_tls_verify,
+            )
+        yield SystemCommand(
+            "Copier le chemin des requêtes",
+            "Chemin (sur l'hôte) du répertoire des requêtes",
+            lambda: copy_host_path(self, self.requests_dir),
+        )
         if isinstance(screen, RequestListScreen):
+            yield SystemCommand(
+                "Copier le chemin",
+                "Chemin (sur l'hôte) du dossier, de la requête ou de l'environnement sous le curseur",
+                screen.action_copy_path,
+            )
             yield SystemCommand(
                 "Import curl", "Créer une requête depuis une commande curl (ctrl+o)",
                 screen.action_import_curl,
@@ -1424,6 +1568,11 @@ class HttpTui(BaseApp):
         if isinstance(screen, RequestScreen):
             yield SystemCommand(
                 "Requêtes", "Revenir à la liste des requêtes", screen.action_back
+            )
+            yield SystemCommand(
+                "Copier le chemin de la requête",
+                "Chemin (sur l'hôte) du fichier .http de cette requête",
+                screen.action_copy_path,
             )
 
 

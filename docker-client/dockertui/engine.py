@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+
+# réexporté : `engine.own_container_id()` reste utilisé par app.py
+from tui_common import own_container_id  # noqa: F401
 
 # labels posés par docker compose sur ses conteneurs
 LABEL_PROJECT = "com.docker.compose.project"
@@ -373,24 +375,6 @@ def _volumes(containers: list[Container], listing: list[dict]) -> list[Volume]:
         ))
     volumes.sort(key=lambda v: (v.project == "", v.project, v.name))
     return volumes
-
-
-_CONTAINER_ID = re.compile(r"/containers/([0-9a-f]{64})/")
-
-
-def own_container_id() -> str:
-    """ID (12 caractères) du conteneur qui exécute la TUI, "" hors Docker.
-
-    Lu dans les montages de /etc/hostname, /etc/hosts… que Docker fait depuis
-    `/var/lib/docker/containers/<id>/` (le nom d'hôte ne sert à rien : le
-    conteneur `tui` est en `network_mode: host`, il a celui de la machine).
-    """
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8") as f:
-            m = _CONTAINER_ID.search(f.read())
-    except OSError:
-        return ""
-    return m[1][:12] if m else ""
 
 
 def snapshot() -> Snapshot:

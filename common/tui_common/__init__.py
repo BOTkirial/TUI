@@ -4,6 +4,7 @@ from .baseapp import COMMON_CSS, BaseApp
 from .clipboard import to_clipboard
 from .dialogs import ChoicePrompt, ConfirmPrompt, Dialog, InputPrompt, cancel_button
 from .files import write_private
+from .hostpath import copy_host_path, host_path, own_container_id
 from .lists import CountLabel, FilterInput, FilterKeys, PickList
 from .screens import (
     FULLSCREEN_BINDING,
@@ -44,8 +45,11 @@ __all__ = [
     "TextViewer",
     "call_ui",
     "cancel_button",
+    "copy_host_path",
     "filter_terms",
+    "host_path",
     "matches",
+    "own_container_id",
     "page_header",
     "switch_tab",
     "to_clipboard",

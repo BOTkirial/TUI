@@ -48,6 +48,7 @@ from tui_common import (
     SubmitTextArea,
     call_ui,
     cancel_button,
+    copy_host_path,
     matches,
     page_header,
     to_clipboard,
@@ -1439,6 +1440,11 @@ class SqlTui(BaseApp):
                 screen.action_history,
             )
         if isinstance(screen, (ConnectionScreen, QueryScreen)):
+            yield SystemCommand(
+                "Copier le chemin des connexions",
+                "Chemin (sur l'hôte) du dossier de connections.json",
+                lambda: copy_host_path(self, self.store.path.parent),
+            )
             yield SystemCommand(
                 "Copier la commande de dump",
                 "pg_dump / mysqldump de la base vers ~/Téléchargements",

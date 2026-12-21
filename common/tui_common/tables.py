@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from dataclasses import dataclass
 from typing import Hashable, Iterable
 
@@ -11,6 +13,55 @@ from textual import events
 from textual.widgets import DataTable
 
 from .clipboard import to_clipboard
+
+# indicateurs de tri ajoutés aux en-têtes par SortState.label
+_SORT_MARKS = (" ▲", " ▼")
+
+
+def _plain(value) -> str:
+    return value.plain if hasattr(value, "plain") else str(value)
+
+
+def table_text(table: DataTable) -> str:
+    """Lignes affichées du tableau (ordre, filtre et tri compris), en-têtes en tête,
+    au format TSV : se colle tel quel dans un tableur.
+
+    Une cellule contenant tabulation, saut de ligne ou guillemet est mise entre
+    guillemets (convention Excel/LibreOffice), sinon elle décalerait les colonnes.
+    """
+    out = io.StringIO()
+    writer = csv.writer(out, dialect="excel-tab", lineterminator="\n")
+    header = []
+    for column in table.ordered_columns:
+        label = _plain(column.label)
+        for mark in _SORT_MARKS:
+            label = label.removesuffix(mark)
+        header.append(label)
+    writer.writerow(header)
+    for row in table.ordered_rows:
+        writer.writerow(_plain(cell) for cell in table.get_row(row.key))
+    return out.getvalue()
+
+
+def displayed_table(screen) -> DataTable | None:
+    """Tableau à copier : celui qui a le focus, sinon le premier affiché à l'écran
+    (un tableau d'un onglet masqué a une région vide)."""
+    focused = screen.focused
+    if isinstance(focused, DataTable):
+        return focused
+    for table in screen.query(DataTable):
+        if table.region.area:
+            return table
+    return None
+
+
+def copy_table(app, table: DataTable) -> None:
+    """Copie tout le tableau (TSV) et l'annonce."""
+    if not table.row_count:
+        app.notify("Tableau vide", severity="warning", timeout=1.5)
+        return
+    to_clipboard(app, table_text(table))
+    app.notify(f"{table.row_count} ligne(s) copiée(s)", timeout=1.5)
 
 
 class AutoWidthTable(DataTable):

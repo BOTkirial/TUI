@@ -17,6 +17,7 @@ from textual.screen import Screen
 from textual.widgets import TextArea
 
 from .clipboard import to_clipboard
+from .tables import copy_table, displayed_table
 
 # styles partagés : à placer en tête du CSS_PATH de chaque app
 COMMON_CSS = Path(__file__).with_name("common.tcss")
@@ -36,6 +37,14 @@ class BaseApp(App):
         for command in super().get_system_commands(screen):
             if command.title != "Screenshot":
                 yield command
+        # `screen` = écran sous la palette : son focus est celui d'avant ctrl+p
+        table = displayed_table(screen)
+        if table is not None:
+            yield SystemCommand(
+                "Copier le tableau",
+                "Toutes les lignes affichées (filtre et tri compris), en TSV pour un tableur",
+                lambda: copy_table(self, table),
+            )
 
     def notify(self, message: str, *, title: str = "", severity="information",
                timeout: float | None = None, markup: bool = False) -> None:

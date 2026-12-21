@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -209,3 +210,30 @@ def delete_request(directory: str | Path, req: HttpRequest) -> Path:
     path = request_path(directory, req.name, req.folder)
     path.unlink(missing_ok=True)
     return path
+
+
+def folder_path(directory: str | Path, folder: str) -> Path:
+    """Chemin d'un sous-dossier de requêtes ; refuse la racine et tout chemin
+    qui sortirait du répertoire (lien symbolique, `..`)."""
+    base = Path(directory).resolve()
+    path = Path(directory) / folder
+    if not folder or base not in path.resolve().parents:
+        raise ValueError(f"Dossier invalide : {folder!r}")
+    return path
+
+
+def folder_files(directory: str | Path, folder: str) -> list[Path]:
+    """Tous les fichiers du dossier et de ses sous-dossiers, cachés compris
+    (ce que supprimerait `delete_request_folder`)."""
+    path = folder_path(directory, folder)
+    return [Path(root) / f for root, _, files in os.walk(path) for f in files]
+
+
+def delete_request_folder(directory: str | Path, folder: str) -> None:
+    """Supprime un dossier de requêtes et tout son contenu (absent : rien à faire).
+
+    Un lien symbolique n'est pas suivi : `rmtree` le refuse (OSError).
+    """
+    path = folder_path(directory, folder)
+    if path.exists() or path.is_symlink():
+        shutil.rmtree(path)

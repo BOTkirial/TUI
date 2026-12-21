@@ -24,6 +24,8 @@ class HttpResult:
     error: str | None = None
     # redirections suivies avant la réponse finale : « 302 https://… »
     redirects: list[str] = field(default_factory=list)
+    # envoyée sans vérifier le certificat TLS (bascule de la palette)
+    tls_unverified: bool = False
 
 
 class _NoCookieJar(CookieJar):
@@ -58,11 +60,15 @@ def _encode_basic_auth(headers: dict[str, str]) -> dict[str, str]:
     return encoded
 
 
-def make_client(timeout: float = 30.0) -> httpx.AsyncClient:
-    """Crée un client réutilisable (connexions persistantes / keep-alive)."""
+def make_client(timeout: float = 30.0, verify: bool = True) -> httpx.AsyncClient:
+    """Crée un client réutilisable (connexions persistantes / keep-alive).
+
+    `verify=False` accepte tout certificat TLS (auto-signé, expiré, autre nom) :
+    client distinct, pour ne pas mélanger ses connexions avec celles vérifiées.
+    """
     return httpx.AsyncClient(
         # le jar lui-même : un `httpx.Cookies` serait recopié dans un CookieJar standard
-        timeout=timeout, follow_redirects=True, cookies=_NoCookieJar()
+        timeout=timeout, follow_redirects=True, cookies=_NoCookieJar(), verify=verify,
     )
 
 
