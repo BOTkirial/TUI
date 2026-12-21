@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -131,15 +131,22 @@ def _cell(value, edited: bool = False) -> Text:
 class ConnectionForm(Dialog[Connection]):
     """Formulaire de création ou de modification d'une connexion."""
 
-    def __init__(self, existing: Connection | None = None):
+    def __init__(self, existing: Connection | None = None, duplicate: bool = False):
         super().__init__()
-        # connexion éditée (None = création)
+        # valeurs initiales du formulaire (None = formulaire vide)
         self._existing = existing
+        # création (nouvelle ou copie de `existing`) plutôt que modification
+        self._creating = existing is None or duplicate
 
     def compose(self) -> ComposeResult:
         conn = self._existing
         with Vertical(id="dialog"):
-            title = "Modifier la connexion" if conn else "Nouvelle connexion"
+            if not conn:
+                title = "Nouvelle connexion"
+            elif self._creating:
+                title = "Dupliquer la connexion"
+            else:
+                title = "Modifier la connexion"
             yield Label(title, classes="section")
             with Horizontal(id="form-columns"):
                 with Vertical(classes="form-column"):
@@ -272,7 +279,7 @@ class ConnectionForm(Dialog[Connection]):
         if conn is None:
             return
         # création ou renommage : ne pas écraser une autre connexion du même nom
-        original = self._existing.name if self._existing else None
+        original = None if self._creating else self._existing.name
         if conn.name != original and any(
             c.name == conn.name for c in self.app.store.connections
         ):
@@ -447,6 +454,28 @@ class ConnectionScreen(FilterKeys, HomeScreen):
             self.app.notify(f"Connexion « {conn.name} » modifiée")
 
         self.app.push_screen(ConnectionForm(original), done)
+
+    def action_duplicate(self) -> None:
+        """Ouvre le formulaire de création pré-rempli avec une copie de la sélection."""
+        original = self._selected_connection()
+        if original is None:
+            self.app.notify("Sélectionne une connexion à dupliquer", severity="warning")
+            return
+        taken = {c.name for c in self.app.store.connections}
+        name, n = f"{original.name} (copie)", 1
+        while name in taken:
+            n += 1
+            name = f"{original.name} (copie {n})"
+        copy = replace(original, name=name)
+
+        def done(conn: Connection | None) -> None:
+            # nom unique : vérifié par le formulaire
+            if conn is None or not self._save_store(self.app.store.add, conn):
+                return
+            self._select_by_name(conn.name)
+            self.app.notify(f"Connexion « {conn.name} » enregistrée")
+
+        self.app.push_screen(ConnectionForm(copy, duplicate=True), done)
 
     def action_delete(self) -> None:
         """Supprime (après confirmation) la connexion sélectionnée."""
@@ -1392,6 +1421,11 @@ class SqlTui(BaseApp):
     def get_system_commands(self, screen):
         yield from super().get_system_commands(screen)
         if isinstance(screen, ConnectionScreen):
+            yield SystemCommand(
+                "Dupliquer la connexion",
+                "Créer une connexion à partir de celle sélectionnée",
+                screen.action_duplicate,
+            )
             yield SystemCommand(
                 "Import DBeaver", "Importer les connexions de DBeaver",
                 screen.action_import_dbeaver,
