@@ -128,6 +128,12 @@ _UNSAVED = (
     "Échap à nouveau pour les abandonner"
 )
 
+# même avertissement, avant d'ouvrir une autre requête depuis le panneau latéral
+_UNSAVED_SWITCH = (
+    "Modifications non enregistrées : ctrl+s pour enregistrer, "
+    "rouvrir l'autre requête pour les abandonner"
+)
+
 @dataclass
 class FuzzRow:
     """Une requête fuzzée et sa réponse (corps tronqué à `_MAX_BODY_KEEP`)."""
@@ -187,13 +193,19 @@ def _env_label(env: EnvFile) -> Text:
 
 class RequestTree(Tree):
     """Arbre des requêtes et environnements : un clic sur une feuille la
-    sélectionne sans l'ouvrir.
+    sélectionne sans l'ouvrir, sauf si `open_on_click` (panneau latéral).
 
     L'ouverture passe par Entrée (`select_cursor` → `NodeSelected`) ;
     un clic sur un dossier le plie/déplie toujours.
     """
 
+    def __init__(self, *args, open_on_click: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._open_on_click = open_on_click
+
     async def _on_click(self, event: events.Click) -> None:
+        if self._open_on_click:
+            return  # Tree._on_click : curseur puis NodeSelected
         line = event.style.meta.get("line")
         node = self.get_node_at_line(line) if line is not None else None
         if node is not None and isinstance(node.data, (HttpRequest, EnvFile)):
@@ -402,7 +414,193 @@ class EnvScreen(Screen[EnvFile]):
             self.dismiss(self._env)
 
 
-class RequestListScreen(FilterKeys, HomeScreen):
+class RequestBrowser(FilterKeys, Vertical):
+    """Filtre + arbre des requêtes et environnements + compteur.
+
+    Partagé par l'écran d'accueil et le panneau latéral de `RequestScreen`.
+    L'écran reçoit `Tree.NodeSelected` (ouverture) ; Suppr en fin de filtre
+    appelle son action `delete` s'il en a une.
+    """
+
+    def __init__(self, *, open_on_click: bool = False, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._open_on_click = open_on_click
+        # nœud par dossier ("" = racine) ; dossiers sur disque
+        self._folder_nodes: dict[str, TreeNode] = {}
+        self.folders: list[str] = []
+        # dossiers dépliés hors filtre (le filtre déplie tout, on restaure ensuite)
+        self._expanded: set[str] = set()
+        self._filtering = False
+
+    def compose(self) -> ComposeResult:
+        yield FilterInput("filtrer les requêtes…", id="request-filter")
+        yield RequestTree(
+            "requests", id="requests", classes="framed list",
+            open_on_click=self._open_on_click,
+        )
+        yield CountLabel()
+
+    @property
+    def filter_input(self) -> FilterInput:
+        return self.query_one("#request-filter", FilterInput)
+
+    @property
+    def list_widget(self) -> RequestTree:
+        return self.query_one("#requests", RequestTree)
+
+    def show(self, select: HttpRequest | EnvFile | None, expanded: set[str]) -> None:
+        """Reconstruit l'arbre depuis la mémoire (dossiers relus sur disque).
+
+        Contrairement à une relecture du disque, garde les requêtes créées mais
+        pas encore enregistrées.
+        """
+        self.folders = list_request_folders(self.app.requests_dir)
+        self._expanded = set(expanded)
+        self._build_tree()
+        self.focus_leaf(select)
+
+    def _build_tree(self) -> None:
+        """(Re)construit l'arbre depuis `app.envs` + `app.requests`, restreint par le filtre.
+
+        Dans chaque dossier : sous-dossiers, puis environnements, puis requêtes.
+        """
+        tree = self.list_widget
+        tree.clear()
+        tree.show_root = False
+        tree.root.expand()
+        self._folder_nodes = {"": tree.root}
+        terms = self.filter_input.terms
+        items = [*self.app.envs, *self.app.requests]
+        if terms:
+            # seuls les dossiers menant à un résultat, tous dépliés ;
+            # créés avant les requêtes pour garder l'ordre dossiers d'abord
+            found = [i for i in items if matches(_leaf_path(i), terms)]
+            needed = {i.folder for i in found}
+            for folder in self.folders:
+                if folder in needed:
+                    self._folder_node(folder)
+            for item in found:
+                self.add_leaf_node(item)
+            for node in self._folder_nodes.values():
+                node.expand()
+        else:
+            # dossiers d'abord (y compris vides) : ils précèdent les fichiers
+            # de leur parent, comme dans un explorateur
+            for folder in self.folders:
+                self._folder_node(folder)
+            for folder in self._expanded:
+                if folder in self._folder_nodes:
+                    self._folder_nodes[folder].expand()
+            for item in items:
+                self.add_leaf_node(item)
+        self.update_count()
+
+    def update_count(self) -> None:
+        shown = sum(isinstance(n.data, HttpRequest) for n in self.iter_nodes())
+        self.query_one(CountLabel).show_count(shown, len(self.app.requests), "requête(s)")
+
+    def rebuild(self, select: HttpRequest | EnvFile | None) -> None:
+        """Reconstruit l'arbre depuis la mémoire en gardant les dossiers dépliés à la main."""
+        self._expanded = self.expanded_folders()
+        self._build_tree()
+        self.focus_leaf(select)
+
+    def expanded_folders(self) -> set[str]:
+        """Dossiers dépliés hors filtre (pendant un filtre : l'état d'avant)."""
+        if self._filtering:
+            return set(self._expanded)
+        return {f for f, n in self._folder_nodes.items() if f and n.is_expanded}
+
+    def filter_changed(self) -> None:
+        filtering = bool(self.filter_input.terms)
+        if filtering and not self._filtering:
+            # mémorise les dossiers dépliés avant que le filtre ne déplie tout
+            self._expanded = self.expanded_folders()
+        self._filtering = filtering
+        under_cursor = self.cursor_item()
+        self._build_tree()
+        # filtre : 1er résultat ; filtre vidé : on reste sur la requête choisie
+        keep = under_cursor if not filtering and _leaf_key(under_cursor) else None
+        self.focus_leaf(keep)
+
+    def filter_submitted(self) -> None:
+        # exécuté par l'arbre : appelé ici, NodeSelected aurait ce conteneur pour
+        # émetteur, et Textual arrête sa remontée chez l'émetteur (avant l'écran)
+        tree = self.list_widget
+        tree.call_later(tree.action_select_cursor)
+
+    def filter_delete(self) -> bool:
+        delete = getattr(self.screen, "action_delete", None)
+        if delete is None:
+            return False
+        delete()
+        return True
+
+    def iter_nodes(self):
+        """Nœuds de l'arbre, dans l'ordre d'affichage."""
+        pending = [self.list_widget.root]
+        while pending:
+            node = pending.pop()
+            yield node
+            pending.extend(reversed(node.children))
+
+    def _node_for(self, item: HttpRequest | EnvFile) -> TreeNode | None:
+        """Nœud affichant `item` (par identité), None s'il est masqué par le filtre."""
+        return next((n for n in self.iter_nodes() if n.data is item), None)
+
+    def _folder_node(self, folder: str) -> TreeNode:
+        """Nœud du dossier `folder`, créé (avec ses parents) au besoin."""
+        node = self._folder_nodes.get(folder)
+        if node is None:
+            parent, _, leaf = folder.rpartition("/")
+            node = self._folder_node(parent).add(
+                Text(f"{leaf}/", style="bold"), data=folder
+            )
+            self._folder_nodes[folder] = node
+        return node
+
+    def add_leaf_node(self, item: HttpRequest | EnvFile) -> TreeNode:
+        label = _env_label(item) if isinstance(item, EnvFile) else _request_label(item)
+        return self._folder_node(item.folder).add_leaf(label, data=item)
+
+    def focus_leaf(self, item: HttpRequest | EnvFile | None) -> None:
+        """Curseur sur `item` s'il est affiché, sinon sur la 1re feuille visible.
+
+        Recherche par identité puis par `_leaf_key` : après une relecture du
+        disque, l'objet est une nouvelle instance.
+        """
+        node = self._node_for(item) if item is not None else None
+        if node is None and item is not None:
+            key = _leaf_key(item)
+            node = next((n for n in self.iter_nodes() if _leaf_key(n.data) == key), None)
+        if node is None:
+            node = next((n for n in self.iter_nodes() if _leaf_key(n.data)), None)
+        if node is None:
+            return
+        parent = node.parent
+        while parent is not None:
+            parent.expand()
+            parent = parent.parent
+        tree = self.list_widget
+        # Tree calcule les lignes paresseusement : lire last_line force ce calcul,
+        # sinon node.line vaut encore -1 et le curseur tombe sur la 1re ligne
+        tree.last_line
+        tree.move_cursor(node)
+
+    def cursor_item(self) -> HttpRequest | EnvFile | str | None:
+        """Donnée du nœud sous le curseur (requête, environnement ou dossier)."""
+        node = self.list_widget.cursor_node
+        return node.data if node is not None else None
+
+    def folder_prefix(self) -> str:
+        """`dossier/` sous le curseur (celui de la requête si c'est une requête),
+        pour pré-remplir un chemin ("" à la racine)."""
+        item = self.cursor_item()
+        folder = item.folder if isinstance(item, (HttpRequest, EnvFile)) else item or ""
+        return f"{folder}/" if folder else ""
+
+
+class RequestListScreen(HomeScreen):
     """Écran d'accueil : choix (ou création) de la requête à ouvrir."""
 
     BINDINGS = [
@@ -416,15 +614,6 @@ class RequestListScreen(FilterKeys, HomeScreen):
         Binding("escape", "clear_filter", "Effacer filtre"),
     ]
 
-    def __init__(self) -> None:
-        super().__init__()
-        # arbre des requêtes : nœud par dossier ("" = racine) ; dossiers sur disque
-        self._folder_nodes: dict[str, TreeNode] = {}
-        self._folders: list[str] = []
-        # dossiers dépliés hors filtre (le filtre déplie tout, on restaure ensuite)
-        self._expanded: set[str] = set()
-        self._filtering = False
-
     def compose(self) -> ComposeResult:
         with Vertical(classes="home"):
             yield from page_header(
@@ -432,9 +621,7 @@ class RequestListScreen(FilterKeys, HomeScreen):
                 "Tape pour filtrer · ↑↓ pour choisir · Entrée pour ouvrir (requête ou .env.*) "
                 "· Suppr pour supprimer",
             )
-            yield FilterInput("filtrer les requêtes…", id="request-filter")
-            yield RequestTree("requests", id="requests", classes="framed list")
-            yield CountLabel()
+            yield RequestBrowser()
             with Horizontal(classes="button-row"):
                 yield Button("Nouvelle", variant="success", action="screen.new")
                 yield Button("Ouvrir", variant="primary", action="screen.open")
@@ -444,16 +631,12 @@ class RequestListScreen(FilterKeys, HomeScreen):
         yield Footer()
 
     @property
-    def filter_input(self) -> FilterInput:
-        return self.query_one("#request-filter", FilterInput)
-
-    @property
-    def list_widget(self) -> RequestTree:
-        return self.query_one("#requests", RequestTree)
+    def browser(self) -> RequestBrowser:
+        return self.query_one(RequestBrowser)
 
     def on_mount(self) -> None:
         self._load_requests()
-        self.filter_input.focus()
+        self.browser.filter_input.focus()
 
     def _set_status(self, text: str) -> None:
         self.query_one(StatusLine).set_text(text)
@@ -474,180 +657,45 @@ class RequestListScreen(FilterKeys, HomeScreen):
             (i for i in [*self.app.envs, *self.app.requests] if _leaf_key(i) == select),
             None,
         )
-        self._show(target, expanded)
+        self.browser.show(target, expanded)
 
     def _show(self, select: HttpRequest | EnvFile | None, expanded: set[str]) -> None:
-        """Reconstruit l'arbre depuis la mémoire (dossiers relus sur disque).
-
-        Contrairement à `_load_requests`, garde les requêtes créées mais pas
-        encore enregistrées.
-        """
-        self._folders = list_request_folders(self.app.requests_dir)
-        self._expanded = set(expanded)
-        self._build_tree()
-        self._focus_leaf(select)
-
-    # --- arbre des requêtes ---------------------------------------------
-    def _build_tree(self) -> None:
-        """(Re)construit l'arbre depuis `app.envs` + `app.requests`, restreint par le filtre.
-
-        Dans chaque dossier : sous-dossiers, puis environnements, puis requêtes.
-        """
-        tree = self.list_widget
-        tree.clear()
-        tree.show_root = False
-        tree.root.expand()
-        self._folder_nodes = {"": tree.root}
-        terms = self.filter_input.terms
-        requests = self.app.requests
-        if terms:
-            # seuls les dossiers menant à un résultat, tous dépliés ;
-            # créés avant les requêtes pour garder l'ordre dossiers d'abord
-            found = [
-                i for i in [*self.app.envs, *requests]
-                if matches(_leaf_path(i), terms)
-            ]
-            needed = {i.folder for i in found}
-            for folder in self._folders:
-                if folder in needed:
-                    self._folder_node(folder)
-            for item in found:
-                self._add_leaf_node(item)
-            for node in self._folder_nodes.values():
-                node.expand()
-            shown = sum(isinstance(i, HttpRequest) for i in found)
-        else:
-            # dossiers d'abord (y compris vides) : ils précèdent les fichiers
-            # de leur parent, comme dans un explorateur
-            for folder in self._folders:
-                self._folder_node(folder)
-            for folder in self._expanded:
-                if folder in self._folder_nodes:
-                    self._folder_nodes[folder].expand()
-            for item in [*self.app.envs, *requests]:
-                self._add_leaf_node(item)
-            shown = len(requests)
-        self.query_one(CountLabel).show_count(shown, len(requests), "requête(s)")
-
-    def _rebuild(self, select: HttpRequest | EnvFile | None) -> None:
-        """Reconstruit l'arbre depuis la mémoire en gardant les dossiers dépliés à la main."""
-        self._expanded = self._expanded_folders()
-        self._build_tree()
-        self._focus_leaf(select)
+        self.browser.show(select, expanded)
 
     def _expanded_folders(self) -> set[str]:
-        """Dossiers dépliés hors filtre (pendant un filtre : l'état d'avant)."""
-        if self._filtering:
-            return self._expanded
-        return {f for f, n in self._folder_nodes.items() if f and n.is_expanded}
-
-    def filter_changed(self) -> None:
-        filtering = bool(self.filter_input.terms)
-        if filtering and not self._filtering:
-            # mémorise les dossiers dépliés avant que le filtre ne déplie tout
-            self._expanded = self._expanded_folders()
-        self._filtering = filtering
-        node = self.list_widget.cursor_node
-        under_cursor = node.data if node is not None else None
-        self._build_tree()
-        # filtre : 1er résultat ; filtre vidé : on reste sur la requête choisie
-        keep = under_cursor if not filtering and _leaf_key(under_cursor) else None
-        self._focus_leaf(keep)
-
-    def filter_delete(self) -> bool:
-        self.action_delete()
-        return True
-
-    def _iter_nodes(self):
-        """Nœuds de l'arbre, dans l'ordre d'affichage."""
-        pending = [self.list_widget.root]
-        while pending:
-            node = pending.pop()
-            yield node
-            pending.extend(reversed(node.children))
-
-    def _node_for(self, item: HttpRequest | EnvFile) -> TreeNode | None:
-        """Nœud affichant `item` (par identité), None s'il est masqué par le filtre."""
-        return next((n for n in self._iter_nodes() if n.data is item), None)
-
-    def _folder_node(self, folder: str) -> TreeNode:
-        """Nœud du dossier `folder`, créé (avec ses parents) au besoin."""
-        node = self._folder_nodes.get(folder)
-        if node is None:
-            parent, _, leaf = folder.rpartition("/")
-            node = self._folder_node(parent).add(
-                Text(f"{leaf}/", style="bold"), data=folder
-            )
-            self._folder_nodes[folder] = node
-        return node
-
-    def _add_leaf_node(self, item: HttpRequest | EnvFile) -> TreeNode:
-        label = _env_label(item) if isinstance(item, EnvFile) else _request_label(item)
-        return self._folder_node(item.folder).add_leaf(label, data=item)
-
-    def _focus_leaf(self, item: HttpRequest | EnvFile | None) -> None:
-        """Curseur sur `item` s'il est affiché, sinon sur la 1re feuille visible.
-
-        Recherche par identité puis par `_leaf_key` : après une relecture du
-        disque, l'objet est une nouvelle instance.
-        """
-        node = self._node_for(item) if item is not None else None
-        if node is None and item is not None:
-            key = _leaf_key(item)
-            node = next((n for n in self._iter_nodes() if _leaf_key(n.data) == key), None)
-        if node is None:
-            node = next((n for n in self._iter_nodes() if _leaf_key(n.data)), None)
-        if node is None:
-            return
-        parent = node.parent
-        while parent is not None:
-            parent.expand()
-            parent = parent.parent
-        tree = self.list_widget
-        # Tree calcule les lignes paresseusement : lire last_line force ce calcul,
-        # sinon node.line vaut encore -1 et le curseur tombe sur la 1re ligne
-        tree.last_line
-        tree.move_cursor(node)
+        return self.browser.expanded_folders()
 
     def _cursor_item(self) -> HttpRequest | EnvFile | str | None:
-        """Donnée du nœud sous le curseur (requête, environnement ou dossier)."""
-        node = self.list_widget.cursor_node
-        return node.data if node is not None else None
-
-    def _selected_folder(self) -> str:
-        """Dossier sous le curseur (celui de la requête si c'est une requête)."""
-        item = self._cursor_item()
-        if isinstance(item, (HttpRequest, EnvFile)):
-            return item.folder
-        return item or ""
+        return self.browser.cursor_item()
 
     def _folder_prefix(self) -> str:
-        """`dossier/` sous le curseur, pour pré-remplir un chemin ("" à la racine)."""
-        folder = self._selected_folder()
-        return f"{folder}/" if folder else ""
+        return self.browser.folder_prefix()
 
     # --- ouverture / retour ----------------------------------------------
     def _open_request(self, req: HttpRequest) -> None:
-        self.app.push_screen(RequestScreen(req), self._request_closed)
+        self.app.push_screen(
+            RequestScreen(req, self._expanded_folders()), self._request_closed
+        )
 
     def _request_closed(self, req: HttpRequest | None) -> None:
-        """Retour de l'éditeur : `req` = dernière version (sauvée ou non) de la requête."""
+        """Retour de l'éditeur : `req` = dernière version (sauvée ou non) de la
+        requête affichée (le panneau latéral a pu en ouvrir une autre)."""
         # reconstruit : le libellé (méthode) a pu changer à la sauvegarde
-        self._rebuild(req)
-        self.filter_input.focus()
+        self.browser.rebuild(req)
+        self.browser.filter_input.focus()
 
     def _add_and_open(self, req: HttpRequest) -> None:
         """Nouvelle requête : en mémoire (même hors filtre), puis ouverte."""
         self.app.requests.append(req)
-        self._add_leaf_node(req)
+        self.browser.add_leaf_node(req)
         self._open_request(req)
 
     def _open_env(self, env: EnvFile) -> None:
         self.app.push_screen(EnvScreen(env), self._env_closed)
 
     def _env_closed(self, env: EnvFile | None) -> None:
-        self._focus_leaf(env)
-        self.filter_input.focus()
+        self.browser.focus_leaf(env)
+        self.browser.filter_input.focus()
 
     # --- évènements ------------------------------------------------------
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
@@ -659,10 +707,10 @@ class RequestListScreen(FilterKeys, HomeScreen):
 
     # --- actions ---------------------------------------------------------
     def action_open(self) -> None:
-        self.list_widget.action_select_cursor()
+        self.browser.list_widget.action_select_cursor()
 
     def action_clear_filter(self) -> None:
-        self.clear_filter()
+        self.browser.clear_filter()
 
     def _valid_parts(self, raw: str) -> list[str] | None:
         """Segments de `a/b/c`, ou None (avec alerte) si un segment est invalide."""
@@ -846,14 +894,14 @@ class RequestListScreen(FilterKeys, HomeScreen):
         if everything:
             name, requests, folders, base = (
                 self.app.requests_dir.resolve().name or "requêtes",
-                self.app.requests, self._folders, "",
+                self.app.requests, self.browser.folders, "",
             )
             item = ""
         elif isinstance(item, HttpRequest):
             name, requests, folders, base = item.name, [item], [], item.folder
         elif isinstance(item, str) and item:  # nœud de dossier
             name, requests, folders, base = (
-                item.rpartition("/")[2], self.app.requests, self._folders, item,
+                item.rpartition("/")[2], self.app.requests, self.browser.folders, item,
             )
         else:
             self.notify("Sélectionne une requête ou un dossier à exporter", severity="warning")
@@ -928,7 +976,8 @@ class RequestListScreen(FilterKeys, HomeScreen):
     def action_delete(self) -> None:
         """Supprime (après confirmation) la requête, l'environnement ou le dossier
         sous le curseur."""
-        node = self.list_widget.cursor_node
+        browser = self.browser
+        node = browser.list_widget.cursor_node
         item = node.data if node is not None else None
         if isinstance(item, str) and item:
             self._delete_folder(item)
@@ -954,7 +1003,7 @@ class RequestListScreen(FilterKeys, HomeScreen):
                 self.notify(f"Suppression impossible : {exc}", severity="error")
                 return
             # curseur ensuite sur la feuille suivante affichée (sinon la précédente)
-            shown = [n.data for n in self._iter_nodes() if _leaf_key(n.data)]
+            shown = [n.data for n in browser.iter_nodes() if _leaf_key(n.data)]
             i = next(k for k, r in enumerate(shown) if r is item)
             if i + 1 < len(shown):
                 neighbour = shown[i + 1]
@@ -965,10 +1014,8 @@ class RequestListScreen(FilterKeys, HomeScreen):
             self.app.requests = [r for r in self.app.requests if r is not item]
             self.app.envs = [e for e in self.app.envs if e is not item]
             node.remove()
-            self._focus_leaf(neighbour)
-            requests = self.app.requests
-            shown_requests = sum(isinstance(n.data, HttpRequest) for n in self._iter_nodes())
-            self.query_one(CountLabel).show_count(shown_requests, len(requests), "requête(s)")
+            browser.focus_leaf(neighbour)
+            browser.update_count()
             done_msg = "Environnement « {} » supprimé" if is_env else "Requête « {} » supprimée"
             self.notify(done_msg.format(_leaf_path(item)))
 
@@ -1004,7 +1051,7 @@ class RequestListScreen(FilterKeys, HomeScreen):
             parts.append(f"{others} autre(s) fichier(s)")
 
         # curseur ensuite sur la 1re feuille affichée après le dossier (sinon avant)
-        leaves = [n.data for n in self._iter_nodes() if _leaf_key(n.data)]
+        leaves = [n.data for n in self.browser.iter_nodes() if _leaf_key(n.data)]
         start = next((k for k, i in enumerate(leaves) if inside(i.folder)), len(leaves))
         following = [i for i in leaves[start:] if not inside(i.folder)]
         neighbour = following[0] if following else (leaves[start - 1] if start else None)
@@ -1056,11 +1103,15 @@ class RequestListScreen(FilterKeys, HomeScreen):
 
 
 class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
-    """Écran de travail sur une requête : édition, envoi, fuzzing.
+    """Écran de travail sur une requête : arbre des requêtes à gauche (pour en
+    ouvrir une autre), édition, envoi, fuzzing.
 
-    Renvoie (dismiss) la dernière version de la requête à l'écran de liste.
-    Le filtre (FilterKeys) est celui des résultats de fuzzing.
+    Renvoie (dismiss) la dernière version de la requête affichée à l'écran de liste.
+    Le filtre (FilterKeys) est celui des résultats de fuzzing ; l'arbre a le sien.
     """
+
+    # terminal étroit : panneau latéral masqué (la barre d'actions ne tiendrait plus)
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (100, "-wide")]
 
     BINDINGS = [
         Binding("ctrl+r", "send", "Envoyer"),
@@ -1071,11 +1122,15 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         *TAB_BINDINGS,
     ]
 
-    def __init__(self, request: HttpRequest):
+    def __init__(self, request: HttpRequest, expanded: set[str] = frozenset()):
         super().__init__()
         # version de référence (sur disque, ou créée) ; l'éditeur porte les modifications
         self._request = request
+        # dossiers dépliés de l'arbre à l'ouverture (ceux de l'écran d'accueil)
+        self._expanded = set(expanded)
+        # un avertissement par geste : Échap (retour) / ouverture d'une autre requête
         self._discard = DiscardGuard(self)
+        self._discard_switch = DiscardGuard(self)
         # résultats de fuzzing + état d'affichage (filtre / tri)
         self.fuzz_rows: list[FuzzRow] = []
         self._fuzz_filter = ""
@@ -1086,38 +1141,55 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="page"):
-            yield from page_header(f"Requête — {_request_path(self._request)}")
-            with Horizontal(id="request-line", classes="chrome"):
-                yield Select(
-                    [(m, m) for m in METHODS], id="method",
-                    value="GET", allow_blank=False,
-                )
-                yield Input(placeholder="https://… (supporte {{fuzz:liste}})", id="url")
-            with Horizontal(id="actions", classes="button-bar chrome"):
-                yield Button("Envoyer", variant="primary", action="screen.send")
-                yield Button("Fuzzer", variant="warning", action="screen.fuzz")
-                yield Button("Enregistrer", variant="success", action="screen.save")
-                # choisir une liste copie sa balise {{fuzz:…}}, à coller où l'on veut
-                yield Select(
-                    [(n, n) for n in self._fuzz_names],
-                    id="fuzzlist", prompt="Balise {{fuzz:…}}", allow_blank=True,
-                )
-            # onglets principaux ; « Requête » contient Headers / Body
-            with TabbedContent(id="main-tabs"):
-                with TabPane("Requête", id="tab-request"):
-                    with TabbedContent(id="request-parts"):
-                        with TabPane("Headers", id="tab-headers"):
-                            yield TextArea(id="headers", classes="editor-area framed")
-                        with TabPane("Body", id="tab-body"):
-                            yield TextArea(id="body", language="json", classes="editor-area framed")
-                with TabPane("Réponse", id="tab-response"):
-                    yield TextViewer(id="response", classes="editor-area framed")
-                with TabPane("Fuzzing", id="tab-fuzz"):
-                    yield FilterInput("filtrer par contenu de la réponse…", id="fuzz-search")
-                    yield AutoWidthTable(id="fuzz-results", cursor_type="row", classes="framed")
-                    yield CountLabel()
+            yield from page_header(self._title())
+            with Horizontal(id="workspace"):
+                # arbre des requêtes : Entrée ou clic ouvre une requête dans l'éditeur
+                yield RequestBrowser(open_on_click=True, id="sidebar", classes="chrome")
+                with Vertical(id="editor"):
+                    with Horizontal(id="request-line", classes="chrome"):
+                        yield Select(
+                            [(m, m) for m in METHODS], id="method",
+                            value="GET", allow_blank=False,
+                        )
+                        yield Input(placeholder="https://… (supporte {{fuzz:liste}})", id="url")
+                    with Horizontal(id="actions", classes="button-bar chrome"):
+                        yield Button("Envoyer", variant="primary", action="screen.send")
+                        yield Button("Fuzzer", variant="warning", action="screen.fuzz")
+                        yield Button("Enregistrer", variant="success", action="screen.save")
+                        # choisir une liste copie sa balise {{fuzz:…}}, à coller où l'on veut
+                        yield Select(
+                            [(n, n) for n in self._fuzz_names],
+                            id="fuzzlist", prompt="Balise {{fuzz:…}}", allow_blank=True,
+                        )
+                    # onglets principaux ; « Requête » contient Headers / Body
+                    with TabbedContent(id="main-tabs"):
+                        with TabPane("Requête", id="tab-request"):
+                            with TabbedContent(id="request-parts"):
+                                with TabPane("Headers", id="tab-headers"):
+                                    yield TextArea(id="headers", classes="editor-area framed")
+                                with TabPane("Body", id="tab-body"):
+                                    yield TextArea(
+                                        id="body", language="json", classes="editor-area framed"
+                                    )
+                        with TabPane("Réponse", id="tab-response"):
+                            yield TextViewer(id="response", classes="editor-area framed")
+                        with TabPane("Fuzzing", id="tab-fuzz"):
+                            yield FilterInput(
+                                "filtrer par contenu de la réponse…", id="fuzz-search"
+                            )
+                            yield AutoWidthTable(
+                                id="fuzz-results", cursor_type="row", classes="framed"
+                            )
+                            yield CountLabel(id="fuzz-count")
             yield StatusLine(hide_empty=True)
         yield Footer()
+
+    def _title(self) -> str:
+        return f"Requête — {_request_path(self._request)}"
+
+    @property
+    def browser(self) -> RequestBrowser:
+        return self.query_one("#sidebar", RequestBrowser)
 
     @property
     def filter_input(self) -> FilterInput:
@@ -1128,13 +1200,41 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         return self.query_one("#fuzz-results", AutoWidthTable)
 
     def on_mount(self) -> None:
+        self.browser.show(self._request, self._expanded)
+        self._fill_editor()
+        self._render_fuzz_table()
+        self.query_one("#url", Input).focus()
+
+    def _fill_editor(self) -> None:
         req = self._request
         self.query_one("#method", Select).value = req.method
         self.query_one("#url", Input).value = req.url
         self.query_one("#headers", TextArea).text = req.headers_text()
         self.query_one("#body", TextArea).text = req.body
+
+    def _open(self, req: HttpRequest) -> None:
+        """Affiche une autre requête dans l'éditeur.
+
+        Comme un retour à la liste : envoi et fuzzing en cours annulés,
+        réponse et résultats de fuzzing abandonnés.
+        """
+        self.workers.cancel_node(self)
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+        self._request = req
+        self._discard.reset()
+        self._discard_switch.reset()
+        self.query_one(".title", Label).update(Text(self._title()))
+        self._fill_editor()
+        self.query_one("#response", TextViewer).text = ""
+        self.fuzz_rows = []
+        self._fuzz_filter = ""
+        self._fuzz_sort = SortState()
+        self.filter_input.set_quietly("")
+        self.query_one("#main-tabs", TabbedContent).get_tab("tab-fuzz").label = "Fuzzing"
         self._render_fuzz_table()
-        self.query_one("#url", Input).focus()
+        self.query_one("#main-tabs", TabbedContent).active = "tab-request"
+        self._set_status("")
 
     def _set_status(self, text: str) -> None:
         self.query_one(StatusLine).set_text(text)
@@ -1166,9 +1266,14 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         )
 
     # --- évènements ------------------------------------------------------
+    def _edited(self) -> None:
+        """Nouvelle modification : les prochains abandons avertiront de nouveau."""
+        self._discard.reset()
+        self._discard_switch.reset()
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "url":
-            self._discard.reset()
+            self._edited()
 
     def filter_changed(self) -> None:
         # filtre sur le contenu de la réponse, avec debounce : le rendu en attente
@@ -1181,17 +1286,27 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id in ("headers", "body"):
-            self._discard.reset()
+            self._edited()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "method":
-            self._discard.reset()
+            self._edited()
         elif event.select.id == "fuzzlist" and not event.select.is_blank():
             tag = f"{{{{fuzz:{event.value}}}}}"
             to_clipboard(self.app, tag)
             self.notify(f"{tag} copié dans le presse-papier", timeout=2)
             # retour au libellé : la même liste peut être recopiée
             event.select.clear()
+
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        # panneau latéral : un dossier se déplie tout seul
+        item = event.node.data
+        if isinstance(item, EnvFile):
+            self.app.push_screen(EnvScreen(item))
+        elif isinstance(item, HttpRequest) and item is not self._request:
+            dirty = self._current_request() != self._request
+            if self._discard_switch.allow(dirty, _UNSAVED_SWITCH):
+                self._open(item)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         # clic sur une ligne -> détail de la réponse dans l'onglet Réponse
@@ -1231,7 +1346,7 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         switch_tab(self.query_one("#main-tabs", TabbedContent), step)
 
     def action_back(self) -> None:
-        if self.leave_fullscreen():
+        if self.leave_fullscreen() or self.browser.clear_filter():
             return
         # modifications non sauvées : on avertit une fois, Échap à nouveau confirme
         if self._discard.allow(self._current_request() != self._request, _UNSAVED):
@@ -1262,6 +1377,8 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         else:
             requests[index] = edited
         self._request = edited
+        # libellé (méthode) de l'arbre, nouvelle instance de la requête
+        self.browser.rebuild(edited)
         self._set_status(f"✓ Enregistrée dans {path}")
 
     def _reload_fuzz_lists(self) -> None:
@@ -1427,7 +1544,9 @@ class RequestScreen(FilterKeys, FullscreenMixin, Screen[HttpRequest]):
         return sorted(rows, key=lambda r: r.idx)
 
     def _show_fuzz_count(self, shown: int) -> None:
-        self.query_one(CountLabel).show_count(shown, len(self.fuzz_rows), "réponse(s)")
+        self.query_one("#fuzz-count", CountLabel).show_count(
+            shown, len(self.fuzz_rows), "réponse(s)"
+        )
 
     def _render_fuzz_table(self) -> None:
         table = self.list_widget

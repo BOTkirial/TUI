@@ -1139,24 +1139,78 @@ class QueryScreen(FilterKeys, FullscreenMixin, Screen):
         is_default = is_new and (row, col) not in self._edits
         self.app.push_screen(CellEditor(source, current, is_default), done)
 
-    def action_new_row(self) -> None:
-        """Ajoute une ligne vide en fin de résultat, insérée au prochain ctrl+s."""
-        result = self._result
-        if result is None or len(result.keys) != 1:
+    def _can_insert(self, verb: str) -> bool:
+        """Ajout de ligne possible : résultat issu d'une seule table, clé primaire comprise."""
+        if self._result is None or len(self._result.keys) != 1:
             self.app.notify(
-                "Ajout impossible : le résultat doit venir d'une seule table "
+                f"{verb} impossible : le résultat doit venir d'une seule table "
                 "dont la clé primaire figure dans le résultat",
                 severity="warning",
             )
+            return False
+        return True
+
+    def action_new_row(self) -> None:
+        """Ajoute une ligne vide en fin de résultat, insérée au prochain ctrl+s."""
+        if self._can_insert("Ajout"):
+            self._append_row({})
+
+    def action_duplicate_row(self) -> None:
+        """Ajoute en fin de résultat une copie de la ligne courante (modifications
+        comprises), insérée au prochain ctrl+s.
+
+        La clé primaire reste à DEFAULT (sinon doublon de clé) ; une valeur binaire
+        aussi, faute de pouvoir la saisir en texte.
+        """
+        table = self.query_one("#results", ResultsTable)
+        if not self._can_insert("Duplication") or not table.row_count:
             return
+        result = self._result
+        source_row = self._row_at(table.cursor_coordinate)
+        (key_indexes,) = result.keys.values()
+        values: dict[int, str | None] = {}
+        skipped_binary = False
+        for col, source in enumerate(result.sources):
+            if source is None or col in key_indexes:
+                continue
+            if (source_row, col) in self._edits:
+                values[col] = self._edits[(source_row, col)]
+            elif source_row in self._new_rows:
+                continue  # cellule DEFAULT d'une ligne ajoutée : reste DEFAULT
+            else:
+                original = result.rows[source_row][col]
+                if isinstance(original, (bytes, bytearray, memoryview)):
+                    skipped_binary = True
+                    continue
+                # NULL d'origine copié en NULL explicite (≠ valeur par défaut)
+                values[col] = None if original is None else _to_text(original)
+        self._append_row(values)
+        if skipped_binary:
+            self.app.notify(
+                "Valeurs binaires non copiées (laissées à DEFAULT)", severity="warning"
+            )
+
+    def _append_row(self, values: dict[int, str | None]) -> None:
+        """Ajoute une ligne en fin de résultat : `values` (colonne -> valeur) saisies,
+        les autres colonnes de la table à DEFAULT."""
+        result = self._result
         row = len(result.rows)
         result.rows.append((None,) * len(result.columns))
         self._new_rows.add(row)
+        for col, value in values.items():
+            self._edits[(row, col)] = value
         self._discard.reset()
         table = self.query_one("#results", ResultsTable)
-        # colonnes calculées (hors table) : vides, non modifiables
+
+        def cell(col: int, source) -> Text:
+            if source is None:
+                return Text("")  # colonne calculée (hors table) : vide, non modifiable
+            if col in values:
+                return _cell(values[col], edited=True)
+            return _default_cell()
+
         table.add_row(
-            *(_default_cell() if source else Text("") for source in result.sources),
+            *(cell(col, source) for col, source in enumerate(result.sources)),
             key=str(row),
         )
         first = next(i for i, source in enumerate(result.sources) if source)
@@ -1438,6 +1492,11 @@ class SqlTui(BaseApp):
             yield SystemCommand(
                 "Historique", "Requêtes déjà exécutées sur cette connexion (F3)",
                 screen.action_history,
+            )
+            yield SystemCommand(
+                "Dupliquer la ligne",
+                "Copier la ligne courante du résultat (sauf la clé primaire), insérée au ctrl+s",
+                screen.action_duplicate_row,
             )
         if isinstance(screen, (ConnectionScreen, QueryScreen)):
             yield SystemCommand(

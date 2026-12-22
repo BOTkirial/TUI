@@ -1,6 +1,32 @@
 /* Client HTTP — complète common.tcss (styles partagés des TUI) */
 
-/* --- écran d'une requête --- */
+/* --- arbre des requêtes (accueil et panneau latéral de l'éditeur) --- */
+RequestBrowser {
+    height: 1fr;
+}
+
+/* --- écran d'une requête : arbre à gauche, éditeur à droite --- */
+#workspace {
+    height: 1fr;
+}
+
+#sidebar {
+    width: 30%;
+    min-width: 28;
+    max-width: 50;
+    /* haut aligné sur la ligne méthode + URL */
+    margin: 1 1 0 0;
+}
+
+/* terminal étroit (< 100 colonnes) : l'éditeur garde toute la largeur */
+RequestScreen.-narrow #sidebar {
+    display: none;
+}
+
+#editor {
+    width: 1fr;
+}
+
 #request-line {
     height: auto;
     margin: 1 0;

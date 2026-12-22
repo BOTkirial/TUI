@@ -10,6 +10,7 @@ from typing import Hashable, Iterable
 from rich.cells import cell_len
 from rich.text import Text
 from textual import events
+from textual.geometry import Size
 from textual.widgets import DataTable
 
 from .clipboard import to_clipboard
@@ -79,9 +80,20 @@ class AutoWidthTable(DataTable):
     """
 
     def _update_dimensions(self, new_rows) -> None:
-        if not self._fast_update_dimensions(new_rows):
+        if self._fast_update_dimensions(new_rows):
+            self._update_virtual_size()
+        else:
             super()._update_dimensions(new_rows)
         self._clear_caches()
+
+    def _update_virtual_size(self) -> None:
+        """Taille défilable, comme en fin de `DataTable._update_dimensions` : sans
+        elle, pas de défilement et le curseur placé hors de la vue y reste."""
+        width = sum(column.get_render_width(self) for column in self.columns.values())
+        header = self.header_height if self.show_header else 0
+        self.virtual_size = Size(
+            width + self._row_label_column_width, self._total_row_height + header
+        )
 
     def _fast_update_dimensions(self, new_rows) -> bool:
         """Largeurs des colonnes pour des lignes de `Text` simples ; False (rien
